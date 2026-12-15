@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+: "${AWS_REGION:?set the AWS project Region}"
+: "${KVSLATE_S3_BUCKET:?set the approved writer bucket}"
+: "${KVSLATE_S3_PREFIX:?set the dedicated writer prefix}"
+: "${KVSLATE_LISTEN:?set the private listen address}"
+: "${CREDENTIALS_DIRECTORY:?start with systemd credentials}"
+
+KVSLATE_PASSWORD=$(cat "$CREDENTIALS_DIRECTORY/redis-password")
+: "${KVSLATE_PASSWORD:?the Redis password is empty}"
+KVSLATE_TLS_CERT="$CREDENTIALS_DIRECTORY/tls-certificate"
+KVSLATE_TLS_KEY="$CREDENTIALS_DIRECTORY/tls-key"
+export KVSLATE_PASSWORD KVSLATE_TLS_CERT KVSLATE_TLS_KEY
+
+exec /usr/local/bin/kvslated "$@"

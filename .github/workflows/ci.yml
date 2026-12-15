@@ -1,0 +1,24 @@
+name: Local gates
+on: [push, pull_request]
+
+jobs:
+  local:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: sudo apt-get update && sudo apt-get install -y redis-tools
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked -- --nocapture
+      - run: cargo build --locked
+      - run: python3 scripts/check.py skeleton
+      - run: python3 scripts/check.py strings
+      - run: python3 scripts/check.py hashes
+      - run: python3 scripts/check.py resp3
+      - run: python3 scripts/check.py scans
+      - run: python3 scripts/check.py transactions
+      - run: python3 scripts/check.py collections
+      - run: python3 scripts/qualification-check.py
+      - run: python3 scripts/tls-check.py
+      - run: python3 scripts/backup-check.py

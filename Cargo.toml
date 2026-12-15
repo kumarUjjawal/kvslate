@@ -1,0 +1,31 @@
+[package]
+name = "kvslate"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[features]
+fuzzing = []
+
+[dependencies]
+bytes = "1"
+futures = "0.3"
+redis = { version = "=0.32.7", default-features = false }
+sha2 = "=0.10.9"
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+slatedb-common = "=0.18.1"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+uuid = { version = "1", features = ["v4"] }
+slatedb = { version = "=0.18.1", default-features = false, features = ["aws", "moka"] }
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+tempfile = "3"

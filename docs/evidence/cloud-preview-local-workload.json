@@ -1,0 +1,322 @@
+{
+  "provider": "local",
+  "region": null,
+  "bucket_class": null,
+  "scratch_prefixes": {
+    "source": "REDACTED_PREFIX",
+    "restored": "REDACTED_PREFIX",
+    "backup": null
+  },
+  "conditional_create_verified": true,
+  "takeover_verified": true,
+  "endpoint_withdrawal_verified": true,
+  "handoff_ms": 33.891,
+  "client_smoke_verified": false,
+  "pinned_client_smoke_verified": false,
+  "restore_verified": true,
+  "restore_checkpoint": "REDACTED_UUID",
+  "restore_copy_ms": 12.356,
+  "restore_ms": 45.743,
+  "restored_expiration_verified": true,
+  "tls_verified": true,
+  "cross_bucket_backup_verified": false,
+  "backup_restore_ms": null,
+  "crash_recovery_ms": 32.895,
+  "crash_ready_ms": 7.561,
+  "recovery_inputs": {
+    "other_bytes": 2757,
+    "sst_bytes": 329,
+    "sst_objects": 1,
+    "wal_bytes": 70988,
+    "wal_objects": 10
+  },
+  "seed_keys_before_crash": 64,
+  "first_read_after_reopen_ms": 0.106,
+  "sampled_rss_kib": 15764,
+  "connections": 2,
+  "commands_per_connection_per_operation": 8,
+  "pipeline": 1,
+  "wal_flush_ms": 10,
+  "value_bytes": 1024,
+  "key_distribution": "one hot read key and one overwrite key per client; even 50/50 mix",
+  "ttl_ms_on_each_write": 0,
+  "cold_read_samples": 2,
+  "cold_first_read_latency_ms": {
+    "p50": 0.237,
+    "p95": 0.264,
+    "p99": 0.264
+  },
+  "serving_prefix_storage": {
+    "before_workload": {
+      "other_bytes": 5726,
+      "sst_bytes": 71315,
+      "sst_objects": 1,
+      "wal_bytes": 70268,
+      "wal_objects": 7
+    },
+    "after_workload": {
+      "other_bytes": 8074,
+      "sst_bytes": 112009,
+      "sst_objects": 2,
+      "wal_bytes": 267719,
+      "wal_objects": 33
+    }
+  },
+  "provider_api_calls": {
+    "get": 39,
+    "get_range": 1,
+    "get_ranges": 0,
+    "head": 0,
+    "list": 5,
+    "list_with_offset": 0,
+    "list_with_delimiter": 0,
+    "put": 55,
+    "multipart_init": 0,
+    "multipart_part": 0,
+    "multipart_complete": 0,
+    "delete": 0
+  },
+  "provider_api_calls_per_million_commands": {
+    "get": 812500,
+    "get_range": 20833,
+    "get_ranges": 0,
+    "head": 0,
+    "list": 104167,
+    "list_with_offset": 0,
+    "list_with_delimiter": 0,
+    "put": 1145833,
+    "multipart_init": 0,
+    "multipart_part": 0,
+    "multipart_complete": 0,
+    "delete": 0
+  },
+  "provider_api_errors": {
+    "get": 38,
+    "get_range": 0,
+    "get_ranges": 0,
+    "head": 0,
+    "list_with_delimiter": 0,
+    "put": 27,
+    "multipart_init": 0,
+    "multipart_part": 0,
+    "multipart_complete": 0,
+    "delete": 0
+  },
+  "garbage_collection": {
+    "calls": {
+      "get": 0,
+      "get_range": 0,
+      "get_ranges": 0,
+      "head": 0,
+      "list": 3,
+      "list_with_offset": 0,
+      "list_with_delimiter": 0,
+      "put": 0,
+      "multipart_init": 0,
+      "multipart_part": 0,
+      "multipart_complete": 0,
+      "delete": 0
+    },
+    "errors": {
+      "get": 0,
+      "get_range": 0,
+      "get_ranges": 0,
+      "head": 0,
+      "list_with_delimiter": 0,
+      "put": 0,
+      "multipart_init": 0,
+      "multipart_part": 0,
+      "multipart_complete": 0,
+      "delete": 0
+    }
+  },
+  "estimated_request_cost_per_million": 2.0833,
+  "measured_commands": 48,
+  "command_and_maintenance_metrics": {
+    "engine.admitted": 48,
+    "engine.rejected": 0,
+    "engine.published": 48,
+    "engine.queue_seconds": {
+      "count": 48,
+      "p50_upper": 1e-05,
+      "p95_upper": 5e-05,
+      "p99_upper": 5e-05
+    },
+    "engine.execution_seconds": {
+      "count": 48,
+      "p50_upper": 5e-05,
+      "p95_upper": 0.0005,
+      "p99_upper": 0.001
+    },
+    "engine.durability_seconds": {
+      "count": 48,
+      "p50_upper": 0.025,
+      "p95_upper": 0.025,
+      "p99_upper": 0.025
+    },
+    "engine.reply_seconds": {
+      "count": 48,
+      "p50_upper": 0.025,
+      "p95_upper": 0.025,
+      "p99_upper": 0.025
+    },
+    "engine.sequence_gap": {
+      "count": 48,
+      "p50_upper": 2.0,
+      "p95_upper": 4.0,
+      "p99_upper": 4.0
+    },
+    "engine.ttl_rewrite_bytes": 131072,
+    "maintenance.expiry_candidates": 0,
+    "maintenance.reclaim_jobs_completed": 4,
+    "maintenance.reclaimed_rows": 192,
+    "maintenance.reclaimed_bytes": 7640,
+    "maintenance.expiry_lag_seconds": {
+      "count": 0,
+      "p50_upper": null,
+      "p95_upper": null,
+      "p99_upper": null
+    },
+    "maintenance.reclaim_age_seconds": {
+      "count": 4,
+      "p50_upper": 0.1,
+      "p95_upper": 0.25,
+      "p99_upper": 0.25
+    },
+    "maintenance.reclaim_unknown_age": 0,
+    "maintenance.untracked_retirements": 0
+  },
+  "compaction_pressure": {
+    "l0_ssts_at_close": 2,
+    "l0_stalls": 0,
+    "backpressure": 0,
+    "memtable_bytes": 195175,
+    "l0_flush_bytes": 40694,
+    "bytes_compacted": 0
+  },
+  "slatedb_cache": {
+    "hits": 515,
+    "misses": 1,
+    "hit_ratio": 0.998062015503876
+  },
+  "cache_mib": 8,
+  "retirement_churn": {
+    "generations": 4,
+    "fields_per_generation": 48,
+    "settle_ms": 1500,
+    "observation_ms_after_last_delete": 1536.016
+  },
+  "checkpoint_backlog": {
+    "checkpoint_observed_unix_ms": 1797249778210,
+    "expired_index_rows": 0,
+    "oldest_expiry_lag_ms": 0,
+    "retired_jobs": 0,
+    "retired_logical_bytes": 0,
+    "retired_rows": 0
+  },
+  "inline_ttl_refresh": {
+    "value_bytes": 32768,
+    "updates": 4,
+    "latency_ms": {
+      "p50": 12.503,
+      "p95": 14.143,
+      "p99": 14.143
+    }
+  },
+  "read_latency_ms": {
+    "p50": 0.136,
+    "p95": 8.606,
+    "p99": 8.606
+  },
+  "write_latency_ms": {
+    "p50": 12.602,
+    "p95": 14.049,
+    "p99": 14.049
+  },
+  "load": {
+    "read_samples": 16,
+    "write_samples": 16,
+    "failed_requests": 0,
+    "rejected_requests": 0,
+    "error_replies": 0,
+    "unexpected_replies": 0,
+    "unanswered_requests": 0,
+    "unattempted_requests": 0,
+    "duration_ms": 113.748,
+    "commands_per_second": 281.322
+  },
+  "binary": {
+    "path": "/work/artifacts/kvslated",
+    "sha256": "67baf4a1d8b16a6cfda7bdb2f76d9dd1448c516ac89bd4bb3a9465e13c2e77d2"
+  },
+  "budget_evaluation": {
+    "status": "pass",
+    "checks": {
+      "failed_workload_requests": {
+        "observed": 0,
+        "maximum": 0,
+        "status": "pass"
+      },
+      "warm_read_p99_ms": {
+        "observed": 8.606,
+        "maximum": 5000,
+        "status": "pass"
+      },
+      "cold_read_p99_ms": {
+        "observed": 0.264,
+        "maximum": 5000,
+        "status": "pass"
+      },
+      "durable_write_p99_ms": {
+        "observed": 14.049,
+        "maximum": 5000,
+        "status": "pass"
+      },
+      "queue_p99_upper_seconds": {
+        "observed": 5e-05,
+        "maximum": 5,
+        "status": "pass"
+      },
+      "reclaim_p99_upper_seconds": {
+        "observed": 0.25,
+        "maximum": 5,
+        "status": "pass"
+      },
+      "crash_recovery_ms": {
+        "observed": 32.895,
+        "maximum": 5000,
+        "status": "pass"
+      },
+      "handoff_ms": {
+        "observed": 33.891,
+        "maximum": 5000,
+        "status": "pass"
+      },
+      "restore_ms": {
+        "observed": 45.743,
+        "maximum": 5000,
+        "status": "pass"
+      },
+      "request_cost_per_million": {
+        "observed": 2.0833,
+        "maximum": 50000,
+        "status": "pass"
+      },
+      "retired_jobs": {
+        "observed": 0,
+        "maximum": 0,
+        "status": "pass"
+      },
+      "retired_logical_bytes": {
+        "observed": 0,
+        "maximum": 0,
+        "status": "pass"
+      },
+      "unexpected_workload_replies": {
+        "observed": 0,
+        "maximum": 0,
+        "status": "pass"
+      }
+    }
+  }
+}

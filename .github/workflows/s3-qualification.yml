@@ -1,0 +1,66 @@
+name: S3 qualification
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: kvslate-s3-qualification
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.KVSLATE_AWS_REGION }}
+      KVSLATE_S3_BUCKET: ${{ vars.KVSLATE_S3_BUCKET }}
+      KVSLATE_S3_PREFIX: ${{ vars.KVSLATE_S3_PREFIX }}
+      KVSLATE_S3_BUCKET_CLASS: ${{ vars.KVSLATE_S3_BUCKET_CLASS }}
+      KVSLATE_BACKUP_REGION: ${{ vars.KVSLATE_BACKUP_REGION }}
+      KVSLATE_BACKUP_BUCKET: ${{ vars.KVSLATE_BACKUP_BUCKET }}
+      KVSLATE_BACKUP_PREFIX: ${{ vars.KVSLATE_BACKUP_PREFIX }}
+      KVSLATE_S3_BUDGET_JSON: ${{ vars.KVSLATE_S3_BUDGET_JSON }}
+      KVSLATE_S3_READ_PRICE_PER_1000: ${{ vars.KVSLATE_S3_READ_PRICE_PER_1000 }}
+      KVSLATE_S3_WRITE_PRICE_PER_1000: ${{ vars.KVSLATE_S3_WRITE_PRICE_PER_1000 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.24.0'
+          cache: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: '0.8.22'
+          enable-cache: false
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.KVSLATE_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.KVSLATE_AWS_REGION }}
+      - run: cargo build --locked
+      - name: Run real-provider durability fault probes
+        run: cargo test --locked --test durability --test object_store_faults real_s3_ -- --ignored --nocapture
+      - name: Run the authenticated provider drill
+        shell: bash
+        run: |
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          options=()
+          if [[ -n "$KVSLATE_S3_BUDGET_JSON" ]]; then
+            budget=$(mktemp)
+            printf '%s\n' "$KVSLATE_S3_BUDGET_JSON" > "$budget"
+            options+=(--budget "$budget")
+          fi
+          if [[ -n "$KVSLATE_S3_READ_PRICE_PER_1000" || -n "$KVSLATE_S3_WRITE_PRICE_PER_1000" ]]; then
+            options+=(--read-price-per-1000 "$KVSLATE_S3_READ_PRICE_PER_1000")
+            options+=(--write-price-per-1000 "$KVSLATE_S3_WRITE_PRICE_PER_1000")
+          fi
+          KVSLATE_PASSWORD="$password" python3 scripts/qualification.py --s3 --tls --client-smoke --pinned-redis-cli \
+            --count 100 --clients 4 --cold-samples 20 --seed-keys 256 --cache-mib 64 \
+            --retired-generations 8 --settle-ms 1500 --ttl-refreshes 16 "${options[@]}" | tee s3-qualification.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s3-qualification
+          path: s3-qualification.json

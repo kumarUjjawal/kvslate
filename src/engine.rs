@@ -1,0 +1,1001 @@
+mod waiters;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use slatedb::{Db, DbStatus};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use crate::command::{DataCommand, strings::StringCommand};
+use crate::command::{blocking::Blocking, keys::KeyCommand, scans::Scan};
+use crate::keyspace::{self, Access, Effects, NamespaceId, Scope, WorkBudget};
+use crate::resp::Reply;
+use crate::scan::Cursors;
+use crate::storage::{PointView, StorageError, Txn};
+use crate::telemetry::EngineMetrics;
+use crate::transaction::{Batch, Queued, WatchedKey, Watches};
+use bytes::Bytes;
+use slatedb_common::metrics::MetricsRecorderHelper;
+use waiters::{CHECK_INTERVAL, Waiters};
+
+pub(crate) const WORK_BUDGET: Duration = Duration::from_secs(10);
+const WORK_COUNT: usize = 32;
+const MAX_TRACKED_RETIREMENTS: usize = 4096;
+const WORK_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct Engine {
+    queue: mpsc::Sender<Request>,
+    count: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    metrics: Arc<EngineMetrics>,
+}
+
+pub(crate) enum Job {
+    Data(DataCommand),
+    Scan(Scan),
+    Keys(crate::scan::Glob),
+    Watch(Vec<Bytes>, oneshot::Sender<Vec<WatchedKey>>),
+    Exec(Batch),
+    AuthenticateNamespace(Bytes, oneshot::Sender<Option<Access>>),
+    Wait {
+        client: i64,
+        command: Blocking,
+        ticket: Option<u64>,
+        deadline: Option<Instant>,
+    },
+    Unblock(i64, bool),
+}
+
+impl From<DataCommand> for Job {
+    fn from(command: DataCommand) -> Self {
+        Self::Data(command)
+    }
+}
+
+struct Request {
+    admitted: Instant,
+    command: Job,
+    access: Access,
+    response: oneshot::Sender<Reply>,
+    size: usize,
+    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+}
+
+impl Job {
+    fn changes_topology(&self) -> bool {
+        fn topology(command: &DataCommand) -> bool {
+            matches!(
+                command,
+                DataCommand::Key(KeyCommand::Flush { .. } | KeyCommand::Namespace { .. })
+            )
+        }
+        match self {
+            Self::Data(command) => topology(command),
+            Self::Exec(batch) => batch
+                .commands
+                .iter()
+                .any(|command| matches!(command, Queued::Data(command) if topology(command))),
+            _ => false,
+        }
+    }
+}
+
+type WatchRegistration = (oneshot::Sender<Vec<WatchedKey>>, Vec<WatchedKey>);
+
+struct Applied {
+    effects: Effects,
+    sequence: u64,
+    ttl_rewrite_bytes: u64,
+    registration: Option<WatchRegistration>,
+}
+
+struct Publication {
+    admitted: Instant,
+    started: Instant,
+    point_read: bool,
+    response: oneshot::Sender<Reply>,
+    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+}
+
+impl Publication {
+    fn publish(
+        self,
+        result: Applied,
+        status: watch::Receiver<DbStatus>,
+        budget: Duration,
+        metrics: Arc<EngineMetrics>,
+    ) -> impl Future<Output = Result<(), EngineError>> {
+        let applied = Instant::now();
+        let sequence_gap = result.sequence.saturating_sub(status.borrow().durable_seq);
+        let queue = self.started - self.admitted;
+        let execution = applied - self.started;
+        metrics.record_execution(self.point_read, queue, execution, sequence_gap);
+        async move {
+            crate::wait_durable(status, result.sequence, budget).await?;
+            let published = Instant::now();
+            metrics.record_publication(
+                self.point_read,
+                published - applied,
+                published - self.admitted,
+            );
+            metrics.published.increment(1);
+            metrics
+                .ttl_rewrite_bytes
+                .increment(result.ttl_rewrite_bytes);
+            tracing::trace!(
+                queue_us = queue.as_micros() as u64,
+                execution_us = execution.as_micros() as u64,
+                durability_us = (published - applied).as_micros() as u64,
+                sequence_gap,
+                "command published",
+            );
+            if let Some((sender, watches)) = result.registration {
+                let _ = sender.send(watches);
+            }
+            let _ = self.response.send(result.effects.into_reply());
+            drop(self.permits);
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EngineError {
+    #[error(transparent)]
+    Store(#[from] StorageError),
+    #[error(transparent)]
+    Durability(#[from] crate::DurabilityError),
+    #[error("command execution exceeded its service budget")]
+    ExecutionTimeout,
+    #[error("storage writer closed")]
+    Closed,
+    #[error(transparent)]
+    Task(#[from] tokio::task::JoinError),
+}
+
+impl Engine {
+    pub(crate) fn start(
+        db: Arc<Db>,
+        maintenance: Duration,
+        budget: Duration,
+        recorder: &MetricsRecorderHelper,
+        point_read_slots: usize,
+    ) -> (Self, tokio::task::JoinHandle<Result<(), EngineError>>) {
+        let (queue, requests) = mpsc::channel(WORK_COUNT);
+        let metrics = Arc::new(EngineMetrics::new(recorder));
+        let engine = Self {
+            queue,
+            count: Arc::new(Semaphore::new(WORK_COUNT)),
+            bytes: Arc::new(Semaphore::new(WORK_BYTES)),
+            metrics: metrics.clone(),
+        };
+        (
+            engine,
+            tokio::spawn(run(
+                db,
+                requests,
+                maintenance,
+                budget,
+                metrics,
+                point_read_slots,
+            )),
+        )
+    }
+
+    pub(crate) async fn execute(&self, command: impl Into<Job>, size: usize) -> Option<Reply> {
+        self.execute_in(command, size, Access::default()).await
+    }
+
+    pub(crate) async fn authenticate_namespace(&self, token: Bytes, size: usize) -> Option<Access> {
+        let (send, receive) = oneshot::channel();
+        if self
+            .execute(Job::AuthenticateNamespace(token, send), size)
+            .await?
+            == Reply::Simple("OK")
+        {
+            receive.await.ok().flatten()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) async fn execute_in(
+        &self,
+        command: impl Into<Job>,
+        size: usize,
+        access: Access,
+    ) -> Option<Reply> {
+        let busy = || {
+            self.metrics.rejected.increment(1);
+            Some(Reply::error("TRYAGAIN Kvslate is busy"))
+        };
+        let Ok(count) = self.count.clone().try_acquire_owned() else {
+            return busy();
+        };
+        let Ok(bytes) = self.bytes.clone().try_acquire_many_owned(size as u32) else {
+            return busy();
+        };
+        let (response, pending) = oneshot::channel();
+        match self.queue.try_send(Request {
+            admitted: Instant::now(),
+            command: command.into(),
+            access,
+            response,
+            size,
+            permits: Some((count, bytes)),
+        }) {
+            Ok(()) => {
+                self.metrics.accepted.increment(1);
+                pending.await.ok()
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => busy(),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+        }
+    }
+}
+
+async fn run(
+    db: Arc<Db>,
+    mut requests: mpsc::Receiver<Request>,
+    maintenance: Duration,
+    budget: Duration,
+    metrics: Arc<EngineMetrics>,
+    point_read_slots: usize,
+) -> Result<(), EngineError> {
+    let status = db.subscribe();
+    let mut closed = status.clone();
+    let mut publishes = JoinSet::new();
+    let read_slots = Arc::new(Semaphore::new(point_read_slots));
+    let mut now = 0;
+    let mut cursors = Cursors::default();
+    let mut watches = Watches::default();
+    let mut waiters = Waiters::default();
+    let mut waiter_tick = tokio::time::interval(CHECK_INTERVAL);
+    waiter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let startup = Txn::begin(&db)?;
+    let mut default_epoch = startup.resolve_epoch(0).await?;
+    startup.read_format().await?;
+    let mut epoch_format = startup.epoch_format();
+    drop(startup);
+    let mut maintenance_seq = 0;
+    let mut retirements = HashMap::new();
+    let next_sweep = tokio::time::sleep(maintenance);
+    tokio::pin!(next_sweep);
+    loop {
+        waiters.clean_up(Instant::now());
+        let request = if let Some((ticket, sequence)) = waiters.next_ready() {
+            if status.borrow().close_reason.is_some() {
+                return Err(EngineError::Closed);
+            }
+            if status.borrow().durable_seq < sequence {
+                let durable = crate::wait_durable(status.clone(), sequence, budget);
+                tokio::pin!(durable);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut durable => { result?; break; }
+                        Some(done) = publishes.join_next() => { done??; }
+                        _ = waiter_tick.tick() => {
+                            waiters.clean_up(Instant::now());
+                            if waiters.next_ready().is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            waiters.clean_up(Instant::now());
+            let Some(request) = waiters.take(ticket) else {
+                continue;
+            };
+            request
+        } else {
+            tokio::select! {
+                biased;
+                _ = async { let _ = closed.wait_for(|value| value.close_reason.is_some()).await; } => return Err(EngineError::Closed),
+                Some(done) = publishes.join_next() => { done??; continue; }
+                _ = waiter_tick.tick(), if !waiters.is_empty() => continue,
+                _ = &mut next_sweep => {
+                    if status.borrow().durable_seq >= maintenance_seq {
+                        let started = Instant::now();
+                        now = monotonic_wall(now);
+                        let work = async {
+                            let txn = Txn::begin(&db)?;
+                            let expiry = txn.sweep_expired(now, 32).await?;
+                            let reclaim = txn.reclaim_page(64).await?;
+                            let changes = txn.take_changes();
+                            let retired = txn.take_retirements();
+                            let sequence = txn.commit().await?;
+                            watches.record(changes);
+                            record_retirements(&mut retirements, retired, &metrics);
+                            Ok::<_, StorageError>((expiry, reclaim, sequence))
+                        };
+                        let (expiry, reclaim, sequence) = tokio::time::timeout(budget, work)
+                            .await.map_err(|_| EngineError::ExecutionTimeout)??;
+                        metrics.maintenance_work.record(started.elapsed().as_secs_f64());
+                        if expiry.entries > 0 || reclaim.worked() {
+                            maintenance_seq = sequence;
+                            let started = reclaim.completed_generation
+                                .and_then(|generation| retirements.remove(&generation));
+                            let status = status.clone();
+                            let metrics = metrics.clone();
+                            publishes.spawn(async move {
+                                crate::wait_durable(status, sequence, budget).await?;
+                                metrics.expiry_candidates.increment(expiry.entries as u64);
+                                if let Some(lag) = expiry.oldest_lag_ms {
+                                    metrics.expiry_lag.record(lag as f64 / 1000.0);
+                                }
+                                if reclaim.completed_generation.is_some() {
+                                    metrics.reclaimed_jobs.increment(1);
+                                    if let Some(started) = started {
+                                        metrics.reclaim_age.record(started.elapsed().as_secs_f64());
+                                    } else {
+                                        metrics.reclaim_unknown_age.increment(1);
+                                    }
+                                }
+                                metrics.reclaimed_rows.increment(reclaim.rows);
+                                metrics.reclaimed_bytes.increment(reclaim.bytes);
+                                Ok(())
+                            });
+                        }
+                    }
+                    next_sweep.as_mut().reset(tokio::time::Instant::now() + maintenance);
+                    continue;
+                }
+                request = requests.recv() => match request {
+                    Some(request) => request,
+                    None => break,
+                },
+            }
+        };
+        let Request {
+            admitted,
+            mut command,
+            access,
+            response,
+            size,
+            permits,
+        } = request;
+        if let Job::Wait {
+            command,
+            ticket,
+            deadline,
+            ..
+        } = &mut command
+        {
+            if response.is_closed() {
+                continue;
+            }
+            if ticket.is_none() && !command.timeout.is_zero() {
+                let Some(at) = Instant::now().checked_add(command.timeout) else {
+                    let _ = response.send(Reply::error("ERR timeout is out of range"));
+                    continue;
+                };
+                *deadline = Some(at);
+            }
+        }
+        let started = Instant::now();
+        now = monotonic_wall(now);
+        let point_read = matches!(
+            command,
+            Job::Data(DataCommand::String(StringCommand::Get(_)))
+        );
+        let mut publication = Publication {
+            admitted,
+            started,
+            point_read,
+            response,
+            permits,
+        };
+        if let Job::Data(DataCommand::String(StringCommand::Get(key))) = &command
+            && access == Access::default()
+            && point_read_slots != 0
+        {
+            if let Ok(slot) = read_slots.clone().try_acquire_owned() {
+                let view = PointView::capture(&db)?;
+                let sequence = view.sequence();
+                let key = key.clone();
+                let status = status.clone();
+                let metrics = metrics.clone();
+                metrics.snapshot_reads.increment(1);
+                publishes.spawn(async move {
+                    let root = tokio::select! {
+                        biased;
+                        _ = publication.response.closed() => return Ok(()),
+                        result = tokio::time::timeout_at((started + budget).into(), view.load_live(default_epoch, &key, now)) =>
+                            result.map_err(|_| EngineError::ExecutionTimeout)??,
+                    };
+                    drop(view);
+                    drop(slot);
+                    let result = Applied {
+                        effects: crate::strings::string_reply(root, true).into(),
+                        sequence,
+                        ttl_rewrite_bytes: 0,
+                        registration: None,
+                    };
+                    publication.publish(result, status, budget, metrics).await
+                });
+                continue;
+            }
+            metrics.snapshot_fallbacks.increment(1);
+        }
+        let topology = command.changes_topology();
+        let mut registration = None;
+        let mut parked = None;
+        let (effects, sequence, ttl_rewrite_bytes) = tokio::time::timeout(budget, async {
+            let txn = Txn::begin(&db)?;
+            if !access.authorized(&txn).await? {
+                return Ok((keyspace::revoked_token().into(), txn.snapshot_seq(), 0));
+            }
+            let epoch = if access.namespace == 0 {
+                default_epoch
+            } else {
+                txn.resolve_epoch(access.namespace).await?
+            };
+            txn.set_epoch(epoch);
+            if epoch_format {
+                txn.use_epoch_format();
+            }
+            let scope = Scope {
+                epoch,
+                namespace: NamespaceId(access.namespace),
+            };
+            let snapshot = txn.snapshot_seq();
+            let effects = match command {
+                Job::Wait {
+                    client,
+                    mut command,
+                    ticket,
+                    deadline,
+                } => {
+                    let effects = command
+                        .evaluate(&txn, now, &mut WorkBudget::default(), true)
+                        .await?;
+                    if Blocking::is_empty(&effects.reply) {
+                        parked = Some((
+                            Job::Wait {
+                                client,
+                                command,
+                                ticket,
+                                deadline,
+                            },
+                            epoch,
+                        ));
+                        return Ok((effects, snapshot, 0));
+                    }
+                    if publication.response.is_closed() {
+                        return Ok((effects, snapshot, 0));
+                    }
+                    effects
+                }
+                Job::Unblock(client, as_error) => {
+                    Reply::Integer(i64::from(waiters.unblock(client, as_error))).into()
+                }
+                Job::AuthenticateNamespace(token, send) => {
+                    let identity = keyspace::authenticate_namespace(&txn, &token).await?;
+                    let _ = send.send(identity);
+                    Reply::Simple("OK").into()
+                }
+                Job::Data(command) => {
+                    keyspace::evaluate(&txn, scope, command, now, &mut WorkBudget::default())
+                        .await?
+                }
+                Job::Scan(scan) => cursors.page(&txn, scan, now).await?.into(),
+                Job::Keys(pattern) => crate::scan::keys(&txn, &pattern, now).await?.into(),
+                Job::Watch(keys, sender) => {
+                    let registered = watches.register(&txn, keys, access.namespace, now).await?;
+                    registration = Some((sender, registered));
+                    Reply::Simple("OK").into()
+                }
+                Job::Exec(batch) => {
+                    let Some(effects) =
+                        crate::transaction::evaluate(&txn, scope, batch, now, &mut cursors).await?
+                    else {
+                        // Dropping the transaction discards all staged writes.
+                        return Ok::<_, StorageError>((
+                            Reply::error(
+                                "EXECABORT Kvslate transaction response exceeds its size limit",
+                            )
+                            .into(),
+                            txn.snapshot_seq(),
+                            0,
+                        ));
+                    };
+                    effects
+                }
+            };
+            let changes = txn.take_changes();
+            let retired = txn.take_retirements();
+            let ttl_rewrite_bytes = txn.ttl_rewrite_bytes();
+            let changed_default = txn.new_default_epoch();
+            let used_epoch_format = txn.epoch_format();
+            let sequence = txn.commit().await?;
+            if let Some(epoch) = changed_default {
+                default_epoch = epoch;
+            }
+            epoch_format = used_epoch_format;
+            if sequence > snapshot {
+                waiters.mark_ready(&changes, topology, sequence);
+            }
+            watches.record(changes);
+            record_retirements(&mut retirements, retired, &metrics);
+            Ok((effects, sequence, ttl_rewrite_bytes))
+        })
+        .await
+        .map_err(|_| EngineError::ExecutionTimeout)??;
+        if let Some((command, epoch)) = parked {
+            waiters.park(
+                Request {
+                    admitted,
+                    command,
+                    access,
+                    size,
+                    response: publication.response,
+                    permits: publication.permits,
+                },
+                epoch,
+            );
+            continue;
+        }
+        let result = Applied {
+            effects,
+            sequence,
+            ttl_rewrite_bytes,
+            registration,
+        };
+        publishes.spawn(publication.publish(result, status.clone(), budget, metrics.clone()));
+    }
+    while let Some(done) = publishes.join_next().await {
+        done??;
+    }
+    Ok(())
+}
+
+fn record_retirements(
+    retirements: &mut HashMap<u64, Instant>,
+    retired: Vec<u64>,
+    metrics: &EngineMetrics,
+) {
+    for generation in retired {
+        if retirements.len() < MAX_TRACKED_RETIREMENTS {
+            retirements.insert(generation, Instant::now());
+        } else {
+            metrics.untracked_retirements.increment(1);
+        }
+    }
+}
+
+fn monotonic_wall(previous: i64) -> i64 {
+    let sample = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    previous.max(i64::try_from(sample).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+async fn evaluate(db: &Db, command: DataCommand, now: i64) -> Result<(Reply, u64), StorageError> {
+    let txn = Txn::begin(db)?;
+    let reply = keyspace::evaluate(
+        &txn,
+        Scope::DEFAULT,
+        command,
+        now,
+        &mut WorkBudget::default(),
+    )
+    .await?
+    .into_reply();
+    Ok((reply, txn.commit().await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use slatedb::{config::Settings, object_store::memory::InMemory};
+
+    #[tokio::test]
+    async fn overload_rejects_before_execution() {
+        let db = Arc::new(
+            Db::builder("overload", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::noop(),
+            0,
+        );
+        let mut calls = JoinSet::new();
+        for _ in 0..8 {
+            let engine = engine.clone();
+            calls.spawn(async move {
+                engine
+                    .execute(
+                        DataCommand::String(StringCommand::Set(
+                            Bytes::from_static(b"accepted"),
+                            Bytes::new(),
+                            Default::default(),
+                        )),
+                        crate::resp::MAX_FRAME,
+                    )
+                    .await
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.bytes.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let reply = engine
+            .execute(
+                DataCommand::String(StringCommand::Set(
+                    Bytes::from_static(b"rejected"),
+                    Bytes::new(),
+                    Default::default(),
+                )),
+                1,
+            )
+            .await;
+        assert_eq!(reply, Some(Reply::error("TRYAGAIN Kvslate is busy")));
+        drop(engine);
+        while !worker.is_finished() {
+            db.flush().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        worker.await.unwrap().unwrap();
+        while let Some(result) = calls.join_next().await {
+            assert_eq!(result.unwrap(), Some(Reply::Simple("OK")));
+        }
+        let txn = Txn::begin(&db).unwrap();
+        assert!(txn.get_root(b"accepted").await.unwrap().is_some());
+        assert!(txn.get_root(b"rejected").await.unwrap().is_none());
+        db.close().await.unwrap();
+    }
+
+    fn data(args: &[&'static str]) -> DataCommand {
+        let parsed = crate::command::parse(
+            args.iter()
+                .map(|s| Bytes::from_static(s.as_bytes()))
+                .collect(),
+        )
+        .unwrap();
+        let crate::command::Command::Data(command) = parsed else {
+            panic!("expected data command")
+        };
+        command
+    }
+
+    #[tokio::test]
+    async fn waiter_releases_admission_and_crosses_two_durable_barriers() {
+        let db = Arc::new(
+            Db::builder("waiter", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::noop(),
+            0,
+        );
+        let DataCommand::Blocking(command) = data(&["BLPOP", "list", "0"]) else {
+            unreachable!()
+        };
+        let mut calls = JoinSet::new();
+        let parked = {
+            let (response, receive) = oneshot::channel();
+            engine
+                .queue
+                .send(Request {
+                    admitted: Instant::now(),
+                    command: Job::Wait {
+                        client: 1,
+                        command,
+                        ticket: None,
+                        deadline: None,
+                    },
+                    access: Access::default(),
+                    response,
+                    size: 1,
+                    permits: Some((
+                        engine.count.clone().acquire_owned().await.unwrap(),
+                        engine.bytes.clone().acquire_owned().await.unwrap(),
+                    )),
+                })
+                .await
+                .unwrap();
+            receive
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.count.available_permits() != WORK_COUNT {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(engine.bytes.available_permits(), WORK_BYTES);
+        calls.spawn({
+            let engine = engine.clone();
+            async move { engine.execute(data(&["RPUSH", "list", "item"]), 1).await }
+        });
+        let wait_for_list = |present| {
+            let db = db.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let txn = Txn::begin(&db).unwrap();
+                        if txn.get_root(b"list").await.unwrap().is_some() == present {
+                            return txn.snapshot_seq();
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let pushed = wait_for_list(true).await;
+        let mut parked = parked;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut parked)
+                .await
+                .is_err()
+        );
+        assert_eq!(wait_for_list(true).await, pushed);
+        assert!(db.status().durable_seq < pushed);
+        db.flush().await.unwrap();
+        let popped = wait_for_list(false).await;
+        assert!(popped > pushed);
+        assert!(db.status().durable_seq < popped);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut parked)
+                .await
+                .is_err()
+        );
+        db.flush().await.unwrap();
+        assert_eq!(
+            parked.await.unwrap(),
+            Reply::Array(vec![Reply::bulk("list"), Reply::bulk("item")])
+        );
+        assert_eq!(
+            calls.join_next().await.unwrap().unwrap(),
+            Some(Reply::Integer(1))
+        );
+        drop(engine);
+        worker.await.unwrap().unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_wal_blocks_noop_reads_and_wrongtype() {
+        for slots in [0, 1] {
+            paused_wal_drill(slots).await;
+        }
+    }
+
+    async fn paused_wal_drill(slots: usize) {
+        use crate::storage::{Root, Value};
+        use slatedb_common::metrics::{DefaultMetricsRecorder, MetricLevel, MetricValue};
+        let db = Arc::new(
+            Db::builder("dependent", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let txn = Txn::begin(&db).unwrap();
+        txn.replace_root(
+            b"hash",
+            None,
+            Some(&Root {
+                deadline: None,
+                value: Value::Hash {
+                    generation: 1,
+                    count: 1,
+                    deadlines: Default::default(),
+                },
+            }),
+        )
+        .unwrap();
+        txn.commit().await.unwrap();
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::new(recorder.clone(), MetricLevel::Info),
+            slots,
+        );
+        let mut pending = Vec::new();
+        for (args, expected) in [
+            (&["INCR", "count"][..], Reply::Integer(1)),
+            (&["INCR", "count"][..], Reply::Integer(2)),
+            (&["GET", "count"][..], Reply::bulk("2")),
+            (&["GET", "missing"][..], Reply::Bulk(None)),
+            (&["GET", "hash"][..], crate::keyspace::wrong_type()),
+            (&["SET", "count", "overwrite", "NX"][..], Reply::Bulk(None)),
+            (
+                &["SET", "hash", "overwrite", "NX", "GET"][..],
+                crate::keyspace::wrong_type(),
+            ),
+        ] {
+            let (response, mut reply) = oneshot::channel();
+            engine
+                .queue
+                .send(Request {
+                    admitted: Instant::now(),
+                    command: data(args).into(),
+                    access: Access::default(),
+                    response,
+                    size: 1,
+                    permits: Some((
+                        engine.count.clone().acquire_owned().await.unwrap(),
+                        engine.bytes.clone().acquire_owned().await.unwrap(),
+                    )),
+                })
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), &mut reply)
+                    .await
+                    .is_err()
+            );
+            pending.push((reply, expected));
+        }
+        let baseline = Txn::begin(&db).unwrap();
+        let root = baseline.get_root(b"count").await.unwrap().unwrap();
+        assert!(matches!(root.value, Value::String(value) if value == "2"));
+        assert!(db.status().durable_seq < baseline.commit().await.unwrap());
+        let snapshot = recorder.snapshot();
+        let count = |name| {
+            snapshot.all().iter().find_map(|metric| {
+                if metric.name == name
+                    && let MetricValue::Counter(count) = metric.value
+                {
+                    return Some(count);
+                }
+                None
+            })
+        };
+        assert_eq!(
+            count("kvslate.engine.snapshot_reads").unwrap_or(0),
+            3 * slots as u64
+        );
+        assert_eq!(count("kvslate.engine.snapshot_fallbacks").unwrap_or(0), 0);
+        assert_eq!(engine.count.available_permits(), WORK_COUNT - pending.len());
+        db.flush().await.unwrap();
+        for (reply, expected) in pending {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), reply)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+        }
+        drop(engine);
+        worker.await.unwrap().unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expiry_boundary_rounding_and_clock_step_on_reopen() {
+        let store = Arc::new(InMemory::new());
+        let db = Db::open("clock", store.clone()).await.unwrap();
+        let exec = |args, now| evaluate(&db, data(args), now);
+        assert_eq!(
+            exec(&["SET", "k", "v", "PXAT", "2000"], 1000)
+                .await
+                .unwrap()
+                .0,
+            Reply::Simple("OK")
+        );
+        assert_eq!(
+            exec(&["TTL", "k"], 1500).await.unwrap().0,
+            Reply::Integer(1)
+        );
+        assert_eq!(
+            exec(&["TTL", "k"], 1501).await.unwrap().0,
+            Reply::Integer(0)
+        );
+        assert_eq!(
+            exec(&["PTTL", "k"], 2000).await.unwrap().0,
+            Reply::Integer(0)
+        );
+        assert_eq!(
+            exec(&["GET", "k"], 2001).await.unwrap().0,
+            Reply::Bulk(None)
+        );
+        assert!(
+            Txn::begin(&db)
+                .unwrap()
+                .get_root(b"k")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        db.close().await.unwrap();
+        let db = Db::open("clock", store).await.unwrap();
+        assert_eq!(
+            evaluate(&db, data(&["GET", "k"]), 2001).await.unwrap().0,
+            Reply::Bulk(None)
+        );
+        assert_eq!(
+            evaluate(&db, data(&["GET", "k"]), 1999).await.unwrap().0,
+            Reply::bulk("v")
+        );
+        assert_eq!(
+            evaluate(&db, data(&["PEXPIREAT", "k", "2000"]), 2000)
+                .await
+                .unwrap()
+                .0,
+            Reply::Integer(1)
+        );
+        assert_eq!(
+            evaluate(&db, data(&["GET", "k"]), 2000).await.unwrap().0,
+            Reply::Bulk(None)
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_wal_closes_admission_and_drops_pending_reply() {
+        let db = Arc::new(
+            Db::builder("stalled", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+            &MetricsRecorderHelper::noop(),
+            0,
+        );
+        assert_eq!(
+            engine.execute(data(&["SET", "applied", "v"]), 80).await,
+            None
+        );
+        assert!(matches!(
+            worker.await.unwrap(),
+            Err(EngineError::Durability(crate::DurabilityError::Timeout))
+        ));
+        assert_eq!(
+            engine
+                .execute(data(&["SET", "after-failure", "v"]), 80)
+                .await,
+            None
+        );
+        let txn = Txn::begin(&db).unwrap();
+        assert!(txn.get_root(b"applied").await.unwrap().is_some());
+        assert!(txn.get_root(b"after-failure").await.unwrap().is_none());
+        db.close().await.unwrap();
+    }
+}

@@ -1,0 +1,35 @@
+/target
+/kvslate-data/
+__pycache__/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
+
+# Local tooling and editor state
+/.cursor/
+/.vscode/
+/.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.pytest_cache/
+.venv/
+*.py[cod]
+
+# Generated rehearsal output
+/scratch/
+/reports/
+/artifacts/
+/lunatv-report.json
+
+# Local database and fuzz output
+/kvslate-data
+/fuzz/crash-*
+/fuzz/leak-*
+/fuzz/oom-*
+/fuzz/timeout-*
+/*-report.json
+/*.jsonl
+/*.log
