@@ -718,11 +718,12 @@ def configuration():
 
 
 def review_commands():
-    from .runner import ROOT
-
-    rows = (ROOT / "docs" / "plans" / "kvrocks-2.17.0.tsv").read_text().splitlines()[1:]
-    commands = [row.split("\t")[0] for row in rows if row.endswith("\tReview")]
-    assert len(commands) == 20 and len(set(commands)) == 20
+    commands = [
+        "APPLYBATCH", "BGSAVE", "COMPACT", "DEBUG", "DIGEST", "DISK", "FLUSHBACKUP",
+        "FLUSHBLOCKCACHE", "FLUSHMEMTABLE", "KMETADATA", "KPROFILE", "LASTSAVE",
+        "PERFLOG", "POLLUPDATES", "RDB", "SHUTDOWN", "SST", "_DB_NAME",
+        "_FETCH_FILE", "_FETCH_META",
+    ]
     for server in ("redis", "kvrocks"):
         with reference(server) as address, Client(address) as client:
             tag, metadata = client.command("COMMAND", "INFO", *commands)

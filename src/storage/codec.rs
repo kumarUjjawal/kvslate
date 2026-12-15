@@ -26,6 +26,7 @@ pub(super) const MAX_VALUE: usize = crate::resp::MAX_FRAME;
 // Namespace epochs                 —           10         Active
 // Namespace credentials            —           11         Active
 // Hash field deadlines             2           12         Active (optional hash payload)
+// Stream consumer groups           —           13         Active (generation-scoped rows)
 //
 // Formats are store-wide gates, not record tags. The integrator must preserve
 // every enabled layout on open and record it atomically with the first write.
@@ -49,6 +50,7 @@ pub(super) const TDIGEST_FORMAT: u8 = 7;
 const TIMESERIES: u8 = 11;
 pub(super) const TIMESERIES_FORMAT: u8 = 8;
 pub(super) const HASH_FIELD_FORMAT: u8 = 12;
+pub(crate) const STREAM_GROUPS_FORMAT: u8 = 13;
 pub(crate) const MAX_HASH_DEADLINES: usize = 512;
 pub(crate) const MAX_TIMED_HASH_FIELDS: u64 = 4096;
 pub(crate) type HashDeadlines = BTreeMap<i64, u64>;

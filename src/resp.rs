@@ -15,11 +15,17 @@ pub(crate) enum Protocol {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Reply {
     Simple(&'static str),
+    ScriptStatus(Bytes),
+    Boolean(bool),
+    BigNumber(Bytes),
+    Verbatim([u8; 3], Bytes),
     Error(String),
     Integer(i64),
     Bulk(Option<Bytes>),
     Text(Bytes),
     Array(Vec<Reply>),
+    Push(Vec<Reply>),
+    Silent,
     NullArray,
     Set(Vec<Reply>),
     Score(f64),
@@ -41,7 +47,12 @@ impl Reply {
 
     pub(crate) fn encoded_upper_bound(&self) -> usize {
         match self {
+            Self::Silent => 0,
             Self::Simple(s) => 3 + s.len(),
+            Self::ScriptStatus(s) => 3 + s.len(),
+            Self::Boolean(_) => 4,
+            Self::BigNumber(s) => 16 + s.len(),
+            Self::Verbatim(_, s) => 20 + s.len(),
             Self::Error(s) => 3 + s.len(),
             Self::Integer(_) => 24,
             Self::Bulk(Some(bytes)) => 16 + bytes.len(),
@@ -55,7 +66,7 @@ impl Reply {
                     .map(|(m, _)| m.encoded_upper_bound() + 368)
                     .sum::<usize>()
             }
-            Self::Array(items) | Self::Set(items) => {
+            Self::Array(items) | Self::Push(items) | Self::Set(items) => {
                 16 + items.iter().map(Self::encoded_upper_bound).sum::<usize>()
             }
             Self::Map(items) => {
@@ -75,6 +86,27 @@ impl Reply {
         }
         match self {
             Self::Simple(value) => line(out, b'+', value.as_bytes()),
+            Self::ScriptStatus(value) => line(out, b'+', value),
+            Self::Boolean(value) => match (protocol, value) {
+                (Protocol::Resp3, true) => out.extend_from_slice(b"#t\r\n"),
+                (Protocol::Resp3, false) => out.extend_from_slice(b"#f\r\n"),
+                (Protocol::Resp2, true) => out.extend_from_slice(b":1\r\n"),
+                (Protocol::Resp2, false) => out.extend_from_slice(b":0\r\n"),
+            },
+            Self::BigNumber(value) => match protocol {
+                Protocol::Resp3 => line(out, b'(', value),
+                Protocol::Resp2 => Self::bulk(value.clone()).encode(out, protocol),
+            },
+            Self::Verbatim(format, value) => match protocol {
+                Protocol::Resp3 => {
+                    line(out, b'=', (value.len() + 4).to_string().as_bytes());
+                    out.extend_from_slice(format);
+                    out.push(b':');
+                    out.extend_from_slice(value);
+                    out.extend_from_slice(b"\r\n");
+                }
+                Protocol::Resp2 => Self::bulk(value.clone()).encode(out, protocol),
+            },
             Self::Error(value) => line(out, b'-', value.as_bytes()),
             Self::Integer(value) => line(out, b':', value.to_string().as_bytes()),
             Self::Map(entries) => {
@@ -121,8 +153,14 @@ impl Reply {
                     item.encode(out, protocol);
                 }
             }
-            Self::Array(items) => {
-                line(out, b'*', items.len().to_string().as_bytes());
+            Self::Silent => {}
+            Self::Array(items) | Self::Push(items) => {
+                let tag = if matches!(self, Self::Push(_)) && protocol == Protocol::Resp3 {
+                    b'>'
+                } else {
+                    b'*'
+                };
+                line(out, tag, items.len().to_string().as_bytes());
                 for item in items {
                     item.encode(out, protocol);
                 }

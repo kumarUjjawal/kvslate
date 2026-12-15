@@ -65,6 +65,8 @@ impl NamespaceRecord {
     }
 }
 
+pub(crate) use codec::STREAM_GROUPS_FORMAT;
+
 pub(crate) type RootChanges = HashMap<(u64, Bytes), bool>;
 
 fn epoch_record(prefix: [u8; 2], id: u64) -> [u8; 10] {
@@ -76,6 +78,9 @@ fn epoch_record(prefix: [u8; 2], id: u64) -> [u8; 10] {
 
 pub(crate) fn known_format(marker: &[u8]) -> bool {
     if marker.contains(&NAMESPACE_FORMAT) && !marker.contains(&EPOCH_FORMAT) {
+        return false;
+    }
+    if marker.contains(&STREAM_GROUPS_FORMAT) && !marker.contains(&codec::STREAM_FORMAT) {
         return false;
     }
     matches!(marker, [1] | [EPOCH_FORMAT, codec::JSON_FORMAT])
@@ -92,6 +97,7 @@ pub(crate) fn known_format(marker: &[u8]) -> bool {
                         | EPOCH_FORMAT
                         | NAMESPACE_FORMAT
                         | codec::HASH_FIELD_FORMAT
+                        | STREAM_GROUPS_FORMAT
                 )
             })
             && marker.windows(2).all(|pair| pair[0] < pair[1]))
@@ -252,11 +258,15 @@ impl Txn {
         self.epoch_format.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn require_format(&self, format: u8) {
+        self.required_formats
+            .fetch_or(1 << format, Ordering::Relaxed);
+    }
+
     pub(crate) async fn activate_epoch_format(&self) -> Result<(), StorageError> {
         if !self.epoch_format() {
             self.use_epoch_format();
-            self.required_formats
-                .fetch_or(1 << EPOCH_FORMAT, Ordering::Relaxed);
+            self.require_format(EPOCH_FORMAT);
             self.stage_required_formats().await?;
         }
         Ok(())

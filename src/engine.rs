@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 use crate::command::{DataCommand, strings::StringCommand};
 use crate::command::{blocking::Blocking, keys::KeyCommand, scans::Scan};
 use crate::keyspace::{self, Access, Effects, NamespaceId, Scope, WorkBudget};
+use crate::pubsub::{self, Registry};
 use crate::resp::Reply;
 use crate::scan::Cursors;
 use crate::storage::{PointView, StorageError, Txn};
@@ -31,6 +32,8 @@ pub(crate) struct Engine {
     count: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     metrics: Arc<EngineMetrics>,
+    pub(crate) pubsub: Arc<Registry>,
+    pub(crate) scripting: Arc<crate::scripting::Scripting>,
 }
 
 pub(crate) enum Job {
@@ -39,6 +42,9 @@ pub(crate) enum Job {
     Keys(crate::scan::Glob),
     Watch(Vec<Bytes>, oneshot::Sender<Vec<WatchedKey>>),
     Exec(Batch),
+    PubSub(crate::command::pubsub::Action),
+    Script(crate::command::scripting::Request),
+    Subscription(i64, crate::command::pubsub::Subscription),
     AuthenticateNamespace(Bytes, oneshot::Sender<Option<Access>>),
     Wait {
         client: i64,
@@ -103,10 +109,11 @@ struct Publication {
 impl Publication {
     fn publish(
         self,
-        result: Applied,
+        mut result: Applied,
         status: watch::Receiver<DbStatus>,
         budget: Duration,
         metrics: Arc<EngineMetrics>,
+        pubsub: Arc<Registry>,
     ) -> impl Future<Output = Result<(), EngineError>> {
         let applied = Instant::now();
         let sequence_gap = result.sequence.saturating_sub(status.borrow().durable_seq);
@@ -134,6 +141,9 @@ impl Publication {
             );
             if let Some((sender, watches)) = result.registration {
                 let _ = sender.send(watches);
+            }
+            if !result.effects.pushes.is_empty() {
+                pubsub.deliver(std::mem::take(&mut result.effects.pushes));
             }
             let _ = self.response.send(result.effects.into_reply());
             drop(self.permits);
@@ -166,11 +176,15 @@ impl Engine {
     ) -> (Self, tokio::task::JoinHandle<Result<(), EngineError>>) {
         let (queue, requests) = mpsc::channel(WORK_COUNT);
         let metrics = Arc::new(EngineMetrics::new(recorder));
+        let pubsub = Arc::new(Registry::default());
+        let scripting = Arc::new(crate::scripting::Scripting::default());
         let engine = Self {
             queue,
             count: Arc::new(Semaphore::new(WORK_COUNT)),
             bytes: Arc::new(Semaphore::new(WORK_BYTES)),
             metrics: metrics.clone(),
+            pubsub: pubsub.clone(),
+            scripting: scripting.clone(),
         };
         (
             engine,
@@ -181,6 +195,7 @@ impl Engine {
                 budget,
                 metrics,
                 point_read_slots,
+                (pubsub, scripting),
             )),
         )
     }
@@ -244,7 +259,9 @@ async fn run(
     budget: Duration,
     metrics: Arc<EngineMetrics>,
     point_read_slots: usize,
+    services: (Arc<Registry>, Arc<crate::scripting::Scripting>),
 ) -> Result<(), EngineError> {
+    let (pubsub, scripting) = services;
     let status = db.subscribe();
     let mut closed = status.clone();
     let mut publishes = JoinSet::new();
@@ -265,11 +282,11 @@ async fn run(
     let next_sweep = tokio::time::sleep(maintenance);
     tokio::pin!(next_sweep);
     loop {
-        waiters.clean_up(Instant::now());
+        if status.borrow().close_reason.is_some() {
+            return Err(EngineError::Closed);
+        }
+        waiters.clean_up(Instant::now(), status.borrow().durable_seq);
         let request = if let Some((ticket, sequence)) = waiters.next_ready() {
-            if status.borrow().close_reason.is_some() {
-                return Err(EngineError::Closed);
-            }
             if status.borrow().durable_seq < sequence {
                 let durable = crate::wait_durable(status.clone(), sequence, budget);
                 tokio::pin!(durable);
@@ -279,7 +296,7 @@ async fn run(
                         result = &mut durable => { result?; break; }
                         Some(done) = publishes.join_next() => { done??; }
                         _ = waiter_tick.tick() => {
-                            waiters.clean_up(Instant::now());
+                            waiters.clean_up(Instant::now(), status.borrow().durable_seq);
                             if waiters.next_ready().is_none() {
                                 break;
                             }
@@ -287,7 +304,10 @@ async fn run(
                     }
                 }
             }
-            waiters.clean_up(Instant::now());
+            waiters.clean_up(Instant::now(), status.borrow().durable_seq);
+            if waiters.next_ready() != Some((ticket, sequence)) {
+                continue;
+            }
             let Some(request) = waiters.take(ticket) else {
                 continue;
             };
@@ -400,6 +420,7 @@ async fn run(
                 let key = key.clone();
                 let status = status.clone();
                 let metrics = metrics.clone();
+                let pubsub = pubsub.clone();
                 metrics.snapshot_reads.increment(1);
                 publishes.spawn(async move {
                     let root = tokio::select! {
@@ -416,7 +437,7 @@ async fn run(
                         ttl_rewrite_bytes: 0,
                         registration: None,
                     };
-                    publication.publish(result, status, budget, metrics).await
+                    publication.publish(result, status, budget, metrics, pubsub).await
                 });
                 continue;
             }
@@ -454,7 +475,19 @@ async fn run(
                     let effects = command
                         .evaluate(&txn, now, &mut WorkBudget::default(), true)
                         .await?;
+                    if publication.response.is_closed() {
+                        return Ok((effects, snapshot, 0));
+                    }
                     if Blocking::is_empty(&effects.reply) {
+                        // XREADGROUP can stage consumer metadata on its first check.
+                        // Refused waiters must discard those writes with the transaction.
+                        if !waiters.has_capacity(size) {
+                            return Ok((
+                                Reply::error("TRYAGAIN Kvslate waiter limit").into(),
+                                snapshot,
+                                0,
+                            ));
+                        }
                         parked = Some((
                             Job::Wait {
                                 client,
@@ -464,15 +497,21 @@ async fn run(
                             },
                             epoch,
                         ));
-                        return Ok((effects, snapshot, 0));
-                    }
-                    if publication.response.is_closed() {
-                        return Ok((effects, snapshot, 0));
                     }
                     effects
                 }
                 Job::Unblock(client, as_error) => {
-                    Reply::Integer(i64::from(waiters.unblock(client, as_error))).into()
+                    let unblocked = waiters.unblock(client, as_error);
+                    let count = i64::from(unblocked.is_some());
+                    if let Some((response, reply, sequence)) = unblocked {
+                        let status = status.clone();
+                        publishes.spawn(async move {
+                            crate::wait_durable(status, sequence, budget).await?;
+                            let _ = response.send(reply);
+                            Ok(())
+                        });
+                    }
+                    Reply::Integer(count).into()
                 }
                 Job::AuthenticateNamespace(token, send) => {
                     let identity = keyspace::authenticate_namespace(&txn, &token).await?;
@@ -490,9 +529,26 @@ async fn run(
                     registration = Some((sender, registered));
                     Reply::Simple("OK").into()
                 }
+                Job::PubSub(action) => pubsub.evaluate(pubsub::scope(access), action),
+                Job::Script(request) => {
+                    scripting
+                        .evaluate(&txn, scope, pubsub::scope(access), request, now)
+                        .await?
+                }
+                Job::Subscription(id, command) => {
+                    pubsub.subscribe(id, pubsub::scope(access), command)
+                }
                 Job::Exec(batch) => {
-                    let Some(effects) =
-                        crate::transaction::evaluate(&txn, scope, batch, now, &mut cursors).await?
+                    let Some(effects) = crate::transaction::evaluate(
+                        &txn,
+                        scope,
+                        batch,
+                        now,
+                        &mut cursors,
+                        (&pubsub, pubsub::scope(access)),
+                        &scripting,
+                    )
+                    .await?
                     else {
                         // Dropping the transaction discards all staged writes.
                         return Ok::<_, StorageError>((
@@ -517,7 +573,9 @@ async fn run(
                 default_epoch = epoch;
             }
             epoch_format = used_epoch_format;
-            if sequence > snapshot {
+            if sequence > snapshot && parked.is_none() {
+                // Empty group reads can change consumer activity without making any
+                // delivery ready. Waking waiters for these writes could loop.
                 waiters.mark_ready(&changes, topology, sequence);
             }
             watches.record(changes);
@@ -537,6 +595,7 @@ async fn run(
                     permits: publication.permits,
                 },
                 epoch,
+                sequence,
             );
             continue;
         }
@@ -546,7 +605,21 @@ async fn run(
             ttl_rewrite_bytes,
             registration,
         };
-        publishes.spawn(publication.publish(result, status.clone(), budget, metrics.clone()));
+        let ordered = !result.effects.pushes.is_empty();
+        let publish = publication.publish(
+            result,
+            status.clone(),
+            budget,
+            metrics.clone(),
+            pubsub.clone(),
+        );
+        if ordered {
+            // Queue pushes in execution order after durability, even if the
+            // requester is gone. Queueing to the socket writer never waits.
+            publish.await?;
+        } else {
+            publishes.spawn(publish);
+        }
     }
     while let Some(done) = publishes.join_next().await {
         done??;
@@ -783,6 +856,309 @@ mod tests {
         drop(engine);
         worker.await.unwrap().unwrap();
         db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pubsub_waits_for_writes_and_exec_after_publisher_disconnect() {
+        use crate::command::pubsub::{Action, Kind, Subscription};
+
+        let db = Arc::new(
+            Db::builder("pubsub", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::noop(),
+            0,
+        );
+        let (kill, _) = watch::channel(());
+        let mut subscriber = engine.pubsub.attach(1, kill);
+        let channel = Bytes::from_static(b"durability");
+        assert_eq!(
+            engine
+                .execute(
+                    Job::Subscription(
+                        1,
+                        Subscription {
+                            kind: Kind::Channel,
+                            add: true,
+                            names: vec![channel.clone()],
+                        }
+                    ),
+                    128,
+                )
+                .await,
+            Some(Reply::Silent)
+        );
+        assert!(subscriber.try_recv().is_some());
+
+        let enqueue_without_receiver = |command| {
+            let (response, receiver) = oneshot::channel();
+            drop(receiver);
+            engine
+                .queue
+                .try_send(Request {
+                    admitted: Instant::now(),
+                    command,
+                    access: Access::default(),
+                    response,
+                    size: 256,
+                    permits: Some((
+                        engine.count.clone().try_acquire_owned().unwrap(),
+                        engine.bytes.clone().try_acquire_many_owned(256).unwrap(),
+                    )),
+                })
+                .unwrap();
+        };
+        let publish = |payload| Action::Publish(channel.clone(), vec![Bytes::from_static(payload)]);
+        let exec = Job::Exec(Batch {
+            commands: vec![
+                crate::transaction::Queued::Data(data(&["SET", "gate", "exec"])),
+                crate::transaction::Queued::PubSub(publish(b"first")),
+                crate::transaction::Queued::PubSub(publish(b"second")),
+            ],
+            watched: Vec::new(),
+            selected: None,
+        });
+        for (write, publication, value, messages) in [
+            (
+                Some(data(&["SET", "gate", "direct"])),
+                Job::PubSub(publish(b"direct")),
+                "direct",
+                &[b"direct".as_slice()][..],
+            ),
+            (
+                None,
+                exec,
+                "exec",
+                &[b"first".as_slice(), b"second".as_slice()][..],
+            ),
+        ] {
+            if let Some(write) = write {
+                enqueue_without_receiver(write.into());
+            }
+            enqueue_without_receiver(publication);
+            let sequence = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let txn = Txn::begin(&db).unwrap();
+                    if matches!(
+                        txn.get_root(b"gate").await.unwrap().map(|root| root.value),
+                        Some(crate::storage::Value::String(current)) if current == value
+                    ) {
+                        break txn.snapshot_seq();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(db.status().durable_seq < sequence);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), subscriber.recv())
+                    .await
+                    .is_err()
+            );
+            db.flush().await.unwrap();
+            for message in messages {
+                let delivery = tokio::time::timeout(Duration::from_secs(2), subscriber.recv())
+                    .await
+                    .unwrap();
+                assert!(db.status().durable_seq >= sequence);
+                assert_eq!(
+                    delivery.frames,
+                    [Reply::Push(vec![
+                        Reply::bulk("message"),
+                        Reply::bulk(channel.clone()),
+                        Reply::bulk(Bytes::from_static(message)),
+                    ])]
+                );
+            }
+        }
+        drop(engine);
+        worker.await.unwrap().unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiter_timeout_waits_for_durability_of_initial_empty_check() {
+        let db = Arc::new(
+            Db::builder("wait-timeout", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        evaluate(&db, data(&["RPUSH", "list", "durable-item"]), 0)
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::noop(),
+            0,
+        );
+        let pop_engine = engine.clone();
+        let pop = tokio::spawn(async move { pop_engine.execute(data(&["LPOP", "list"]), 1).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if Txn::begin(&db)
+                    .unwrap()
+                    .get_root(b"list")
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let DataCommand::Blocking(command) = data(&["BLPOP", "list", ".01"]) else {
+            unreachable!()
+        };
+        let wait_engine = engine.clone();
+        let mut wait = tokio::spawn(async move {
+            wait_engine
+                .execute(
+                    Job::Wait {
+                        client: 1,
+                        command,
+                        ticket: None,
+                        deadline: None,
+                    },
+                    1,
+                )
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), &mut wait)
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.count.available_permits(), WORK_COUNT - 1);
+        db.flush().await.unwrap();
+        assert_eq!(pop.await.unwrap(), Some(Reply::bulk("durable-item")));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), wait)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(Reply::NullArray),
+        );
+        drop(engine);
+        worker.await.unwrap().unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fenced_writer_drops_a_parked_waiter_and_its_trigger() {
+        let store = Arc::new(InMemory::new());
+        let db = Arc::new(
+            Db::builder("fenced-waiter", store.clone())
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::noop(),
+            0,
+        );
+        let DataCommand::Blocking(command) = data(&["BLPOP", "list", "0"]) else {
+            unreachable!()
+        };
+        let (response, pending) = oneshot::channel();
+        engine
+            .queue
+            .send(Request {
+                admitted: Instant::now(),
+                command: Job::Wait {
+                    client: 1,
+                    command,
+                    ticket: None,
+                    deadline: None,
+                },
+                access: Access::default(),
+                response,
+                size: 1,
+                permits: Some((
+                    engine.count.clone().acquire_owned().await.unwrap(),
+                    engine.bytes.clone().acquire_owned().await.unwrap(),
+                )),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.count.available_permits() != WORK_COUNT {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let push_engine = engine.clone();
+        let push = tokio::spawn(async move {
+            push_engine
+                .execute(data(&["RPUSH", "list", "lost"]), 1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if Txn::begin(&db)
+                    .unwrap()
+                    .get_root(b"list")
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let replacement = Db::open("fenced-waiter", store).await.unwrap();
+        let _ = db.flush().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(pending.await.is_err());
+        assert_eq!(push.await.unwrap(), None);
+        assert!(
+            Txn::begin(&replacement)
+                .unwrap()
+                .get_root(b"list")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        replacement.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -25,6 +25,8 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 tokio-rustls = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+mlua = { version = "=0.11.6", features = ["lua51", "vendored"] }
+sha1 = "=0.10.6"
 
 [dev-dependencies]
 async-trait = "0.1"

@@ -411,7 +411,7 @@ fn parse_command(mut args: Vec<Bytes>) -> Result<Command, Reply> {
     connection(Registry(query))
 }
 
-fn get_keys(args: &[Bytes]) -> Reply {
+pub(super) fn get_keys(args: &[Bytes]) -> Reply {
     let Some(spec) = lookup(&args[0]) else {
         return Reply::error("ERR Invalid command specified");
     };
@@ -576,7 +576,7 @@ pub(super) fn review_error(name: &[u8]) -> Option<Reply> {
         ),
         (
             b"DIGEST",
-            "DIGEST is unsupported because Kvslate has no Kvrocks digest codec",
+            "DIGEST is unsupported because Kvslate has no per-key digest codec",
         ),
         (
             b"DISK",

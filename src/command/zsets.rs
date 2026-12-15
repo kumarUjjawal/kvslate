@@ -1,3 +1,4 @@
+use super::blocking::{self, Blocking, Operation as BlockingOperation};
 use super::scans::{CollectionKind, Scan, ScanCommand};
 use super::{Command, DataCommand, MANY, Spec, collection, integer, syntax};
 use crate::collections::Collection::SortedSet as Zsets;
@@ -295,6 +296,32 @@ pub(super) static SPECS: &[Spec] = &[
     spec!("zpopmin", -2, 2, 1, 1, true, |a| parse_pop(a, false)),
     spec!("zpopmax", -2, 2, 1, 1, true, |a| parse_pop(a, true)),
     with_keys(spec!("zmpop", -4, MANY, 0, 0, true, parse_mpop)),
+    Spec {
+        blocking: true,
+        ..spec!("bzpopmin", -3, MANY, -2, 1, true, |a| blocking_pop(
+            a, false
+        ))
+    },
+    Spec {
+        blocking: true,
+        ..spec!("bzpopmax", -3, MANY, -2, 1, true, |a| blocking_pop(a, true))
+    },
+    Spec {
+        blocking: true,
+        key_query: Some(blocking::get_keys),
+        ..spec!("bzmpop", -5, MANY, 0, 0, true, |mut a| {
+            let timeout = blocking::seconds(&a.remove(0))?;
+            let (keys, reverse, count) = mpop_args("bzmpop", &a)?;
+            Blocking::parse(
+                keys.to_vec(),
+                timeout,
+                BlockingOperation::SortedSetPop {
+                    reverse,
+                    count: Some(count),
+                },
+            )
+        })
+    },
     with_keys(spec!("zinter", -3, MANY, 0, 0, false, |a| parse_algebra(
         "zinter",
         a,
@@ -647,7 +674,31 @@ fn parse_pop(args: Vec<Bytes>, reverse: bool) -> Result<Command, Reply> {
 }
 
 fn parse_mpop(args: Vec<Bytes>) -> Result<Command, Reply> {
-    let keys = input_count("zmpop", &args[0], args.len() - 2)?;
+    let (keys, reverse, count) = mpop_args("zmpop", &args)?;
+    collection(
+        keys[0].clone(),
+        Zsets(SortedSet::MultiPop {
+            rest: keys[1..].to_vec(),
+            reverse,
+            count,
+        }),
+    )
+}
+
+fn blocking_pop(mut keys: Vec<Bytes>, reverse: bool) -> Result<Command, Reply> {
+    let timeout = blocking::seconds(&keys.pop().unwrap())?;
+    Blocking::parse(
+        keys,
+        timeout,
+        BlockingOperation::SortedSetPop {
+            reverse,
+            count: None,
+        },
+    )
+}
+
+fn mpop_args<'a>(name: &str, args: &'a [Bytes]) -> Result<(&'a [Bytes], bool, i64), Reply> {
+    let keys = input_count(name, &args[0], args.len() - 2)?;
     let (direction, options) = args[keys + 1..].split_first().ok_or_else(syntax)?;
     let reverse = if direction.eq_ignore_ascii_case(b"MAX") {
         true
@@ -667,14 +718,7 @@ fn parse_mpop(args: Vec<Bytes>) -> Result<Command, Reply> {
         }
         _ => return Err(syntax()),
     };
-    collection(
-        args[1].clone(),
-        Zsets(SortedSet::MultiPop {
-            rest: args[2..=keys].to_vec(),
-            reverse,
-            count,
-        }),
-    )
+    Ok((&args[1..=keys], reverse, count))
 }
 
 fn input_count(name: &str, arg: &[u8], available: usize) -> Result<usize, Reply> {

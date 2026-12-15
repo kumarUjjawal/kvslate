@@ -6,6 +6,7 @@ use super::{Command, DataCommand, Spec};
 use crate::keyspace::{Effects, WorkBudget};
 use crate::resp::Reply;
 use crate::storage::{StorageError, Txn};
+use crate::streams::Id;
 
 pub(crate) const MAX_WAIT_KEYS: usize = 32;
 
@@ -18,8 +19,17 @@ pub(crate) struct Blocking {
 
 #[derive(Debug)]
 pub(crate) enum Operation {
+    GroupRead(super::streams::groups::GroupRead),
+    StreamRead {
+        after: Vec<Option<Id>>,
+        count: Option<u64>,
+    },
     ListPop {
         left: bool,
+        count: Option<i64>,
+    },
+    SortedSetPop {
+        reverse: bool,
         count: Option<i64>,
     },
     ListMove {
@@ -45,6 +55,10 @@ impl Blocking {
         })))
     }
 
+    pub(crate) fn may_park(&self) -> bool {
+        !matches!(&self.operation, Operation::GroupRead(read) if !read.blocking)
+    }
+
     pub(crate) fn timeout_reply(&self) -> Reply {
         Reply::NullArray
     }
@@ -56,7 +70,23 @@ impl Blocking {
         work: &mut WorkBudget,
         parking: bool,
     ) -> Result<Effects, StorageError> {
-        let reply = crate::collections::blocking_list(txn, now, work, self).await?;
+        let reply = match &mut self.operation {
+            Operation::GroupRead(read) => {
+                crate::streams::read_group(txn, &self.keys, read, now, work).await?
+            }
+            Operation::StreamRead { after, count } => {
+                crate::streams::blocking_read(txn, &self.keys, after, *count, now, work).await?
+            }
+            Operation::ListPop { .. } | Operation::ListMove { .. } => {
+                crate::collections::blocking_list(txn, now, work, self).await?
+            }
+            Operation::SortedSetPop { reverse, count } => {
+                crate::collections::zsets::blocking_pop(
+                    txn, now, work, &self.keys, *reverse, *count,
+                )
+                .await?
+            }
+        };
         Ok(
             if !parking
                 && matches!(self.operation, Operation::ListMove { .. })
@@ -96,4 +126,10 @@ pub(super) fn seconds(raw: &[u8]) -> Result<Duration, Reply> {
         return Err(Reply::error("ERR timeout is out of range"));
     }
     Ok(Duration::from_millis(ms as u64))
+}
+
+pub(super) fn millis(raw: &[u8]) -> Result<Duration, Reply> {
+    u64::try_from(super::integer(raw)?)
+        .map(Duration::from_millis)
+        .map_err(|_| Reply::error("ERR timeout is negative"))
 }

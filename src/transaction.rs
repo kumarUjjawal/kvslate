@@ -16,6 +16,8 @@ use crate::storage::{RootChanges, StorageError, Txn};
 pub(crate) enum Queued {
     Data(DataCommand),
     Scan(Scan),
+    PubSub(crate::command::pubsub::Action),
+    Script(crate::command::scripting::Request),
     Immediate(Reply),
     Select(u64),
     Time,
@@ -100,6 +102,8 @@ pub(crate) async fn evaluate(
     batch: Batch,
     now: i64,
     cursors: &mut Cursors,
+    pubsub: (&crate::pubsub::Registry, keyspace::Access),
+    scripting: &crate::scripting::Scripting,
 ) -> Result<Option<Effects>, StorageError> {
     for watch in batch.watched {
         let epoch = if watch.namespace == scope.namespace.0 {
@@ -139,6 +143,16 @@ pub(crate) async fn evaluate(
                     &mut WorkBudget::default(),
                 )
                 .await?
+            }
+            Queued::PubSub(action) => pubsub.0.evaluate(pubsub.1, action),
+            Queued::Script(request) => {
+                let scope = Scope {
+                    epoch: txn.epoch(),
+                    ..scope
+                };
+                scripting
+                    .evaluate(txn, scope, pubsub.1, request, now)
+                    .await?
             }
             Queued::Scan(scan) => staged_cursors
                 .get_or_insert_with(|| cursors.clone())

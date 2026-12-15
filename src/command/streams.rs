@@ -1,3 +1,6 @@
+pub(crate) mod groups;
+
+use super::blocking::{self, Blocking, Operation};
 use super::{Command, DataCommand, MANY, Spec, arity, integer, invalid_int, syntax};
 use crate::resp::Reply;
 use crate::streams::Id;
@@ -31,6 +34,7 @@ pub(crate) enum StreamCommand {
         max_deleted: Option<Id>,
     },
     Info(Option<u64>),
+    Group(Box<groups::GroupCommand>),
 }
 
 #[derive(Debug)]
@@ -76,8 +80,22 @@ pub(super) static SPECS: &[Spec] = &[
     spec!("xdel", -3, MANY, 1, 1, true, delete),
     Spec {
         key_query: Some(get_keys),
+        blocking: true,
         ..spec!("xread", -4, MANY, 0, 0, false, read)
     },
+    Spec {
+        blocking: true,
+        key_query: Some(blocking::get_keys),
+        ..spec!("xreadgroup", -7, MANY, 0, 0, true, groups::xreadgroup)
+    },
+    Spec {
+        key_query: Some(get_keys),
+        ..spec!("xgroup", -2, MANY, 0, 0, true, groups::xgroup)
+    },
+    spec!("xack", -4, MANY, 1, 1, true, groups::xack),
+    spec!("xpending", -3, 8, 1, 1, false, groups::xpending),
+    spec!("xclaim", -6, MANY, 1, 1, true, groups::xclaim),
+    spec!("xautoclaim", -6, 8, 1, 1, true, groups::xautoclaim),
     spec!("xsetid", -3, MANY, 1, 1, true, set_id),
     Spec {
         key_query: Some(get_keys),
@@ -276,6 +294,7 @@ fn delete(mut args: Vec<Bytes>) -> Result<Command, Reply> {
 
 fn read(args: Vec<Bytes>) -> Result<Command, Reply> {
     let mut count = None;
+    let mut timeout = None;
     let mut index = 0;
     let entries = loop {
         let option = args.get(index).ok_or_else(syntax)?;
@@ -285,7 +304,8 @@ fn read(args: Vec<Bytes>) -> Result<Command, Reply> {
             count = Some(unsigned(args.get(index + 1).ok_or_else(syntax)?)?);
             index += 2;
         } else if option.eq_ignore_ascii_case(b"BLOCK") {
-            return Err(Reply::error("ERR Kvslate XREAD BLOCK is unsupported"));
+            timeout = Some(blocking::millis(args.get(index + 1).ok_or_else(syntax)?)?);
+            index += 2;
         } else {
             return Err(syntax());
         }
@@ -296,18 +316,26 @@ fn read(args: Vec<Bytes>) -> Result<Command, Reply> {
         ));
     }
     let (keys, ids) = entries.split_at(entries.len() / 2);
-    let mut sources = keys.iter().cloned().zip(ids.iter().map(|arg| {
-        if arg.as_ref() == b"$" {
-            Ok(None)
-        } else {
-            id(arg, 0).map(Some)
-        }
-    }));
+    let after = ids
+        .iter()
+        .map(|arg| {
+            if arg.as_ref() == b"$" {
+                Ok(None)
+            } else {
+                id(arg, 0).map(Some)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(timeout) = timeout {
+        return Blocking::parse(
+            keys.to_vec(),
+            timeout,
+            Operation::StreamRead { after, count },
+        );
+    }
+    let mut sources = keys.iter().cloned().zip(after);
     let (key, first) = sources.next().unwrap();
-    let first = first?;
-    let rest = sources
-        .map(|(key, id)| id.map(|id| (key, id)))
-        .collect::<Result<_, _>>()?;
+    let rest = sources.collect();
     stream(key, StreamCommand::Read { first, rest, count })
 }
 
@@ -349,6 +377,9 @@ fn set_id(args: Vec<Bytes>) -> Result<Command, Reply> {
 }
 
 fn info(args: Vec<Bytes>) -> Result<Command, Reply> {
+    if let Some(command) = groups::xinfo(&args) {
+        return command;
+    }
     let full = match args.as_slice() {
         [sub, _] if sub.eq_ignore_ascii_case(b"STREAM") => None,
         [sub, _, full]
@@ -373,9 +404,17 @@ fn info(args: Vec<Bytes>) -> Result<Command, Reply> {
 }
 
 fn get_keys(spec: &Spec, args: &[Bytes]) -> Reply {
-    let Ok(Command::Data(DataCommand::Stream(first, command))) = (spec.parse)(args.to_vec()) else {
-        return Reply::error("ERR Invalid arguments specified for command");
+    let (first, command) = match (spec.parse)(args.to_vec()) {
+        Ok(Command::Data(DataCommand::Stream(first, command))) => (first, command),
+        Ok(Command::Data(DataCommand::Blocking(command))) => {
+            return Reply::Array(command.keys.into_iter().map(Reply::bulk).collect());
+        }
+        _ => return Reply::error("ERR Invalid arguments specified for command"),
     };
+    if matches!(&command, StreamCommand::Group(command) if matches!(**command, groups::GroupCommand::Help(_)))
+    {
+        return Reply::error("ERR The command has no key arguments");
+    }
     let mut keys = vec![Reply::bulk(first)];
     if let StreamCommand::Read { rest, .. } = command {
         keys.extend(rest.into_iter().map(|(key, _)| Reply::bulk(key)));

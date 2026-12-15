@@ -7,6 +7,9 @@ pub(crate) enum Command {
     Connection(connection::ConnectionCommand),
     Data(DataCommand),
     Scan(scans::ScanCommand),
+    Subscription(pubsub::Subscription),
+    PubSub(pubsub::Action),
+    Script(scripting::Request),
 }
 
 #[derive(Debug)]
@@ -64,7 +67,9 @@ pub(crate) mod hashes;
 pub(crate) mod json;
 pub(crate) mod keys;
 pub(crate) mod lists;
+pub(crate) mod pubsub;
 pub(crate) mod scans;
+pub(crate) mod scripting;
 pub(crate) mod sets;
 pub(crate) mod sortedint;
 pub(crate) mod streams;
@@ -89,6 +94,8 @@ fn specs() -> impl Iterator<Item = &'static Spec> {
         json::SPECS,
         bloom::SPECS,
         sortedint::SPECS,
+        pubsub::SPECS,
+        scripting::SPECS,
     ]
     .into_iter()
     .flatten()

@@ -213,6 +213,7 @@ impl Traffic {
         connected: usize,
         max_clients: usize,
         monitors: usize,
+        pubsub_slow_disconnects: u64,
     ) -> Reply {
         let includes = |section: &[u8]| {
             sections.is_empty()
@@ -250,7 +251,8 @@ impl Traffic {
             let _ = write!(
                 text,
                 "# Stats\r\ntotal_connections_received:{}\r\nrejected_connections:{}\r\n\
-                 total_commands_processed:{}\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\r\n",
+                 total_commands_processed:{}\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
+                 pubsub_slow_disconnects:{pubsub_slow_disconnects}\r\n\r\n",
                 self.accepted.load(Relaxed),
                 self.rejected.load(Relaxed),
                 self.commands.load(Relaxed),

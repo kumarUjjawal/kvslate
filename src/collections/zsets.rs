@@ -606,6 +606,42 @@ enum PopShape {
     Single,
     Counted,
     Multi,
+    BlockingSingle,
+}
+
+pub(crate) async fn blocking_pop(
+    txn: &Txn,
+    now: i64,
+    work: &WorkBudget,
+    keys: &[Bytes],
+    reverse: bool,
+    requested: Option<i64>,
+) -> Result<Reply, StorageError> {
+    for key in keys {
+        let source = Context::load(txn, key, now).await?;
+        match source.live().map(|root| &root.value) {
+            Some(Value::Zset { generation, count }) => {
+                let shape = if requested.is_some() {
+                    PopShape::Multi
+                } else {
+                    PopShape::BlockingSingle
+                };
+                return pop(
+                    &source,
+                    *generation,
+                    *count,
+                    reverse,
+                    requested.unwrap_or(1),
+                    shape,
+                    work,
+                )
+                .await;
+            }
+            Some(_) => return Ok(wrong_type()),
+            None => {}
+        }
+    }
+    Ok(Reply::NullArray)
 }
 
 async fn pop(
@@ -639,6 +675,14 @@ async fn pop(
         PopShape::Single => {
             let (member, score) = items.first().ok_or(StorageError::Format)?;
             pair(member, *score)
+        }
+        PopShape::BlockingSingle => {
+            let (member, score) = items.first().ok_or(StorageError::Format)?;
+            Reply::Array(vec![
+                Reply::bulk(Bytes::copy_from_slice(context.key)),
+                Reply::bulk(member.clone()),
+                Reply::Score(*score),
+            ])
         }
         PopShape::Counted => Reply::ScoredArray(
             items

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse a Kvrocks-to-Kvslate migration with the unchanged LunaTV container."""
+"""Rehearse a migration to Kvslate with the LunaTV container."""
 
 import argparse
 from contextlib import ExitStack

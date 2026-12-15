@@ -71,14 +71,13 @@ pub(crate) fn revoked_token() -> Reply {
     Reply::error("NOAUTH Kvslate namespace authentication has expired.")
 }
 
-// Blocking commands and Pub/Sub will define the first events.
+// Blocking commands will define the first wake events.
 pub(crate) enum WaitKey {}
-pub(crate) enum Push {}
 
 pub(crate) struct Effects {
     pub(crate) reply: Reply,
     pub(crate) wake: Vec<WaitKey>,
-    pub(crate) pushes: Vec<Push>,
+    pub(crate) pushes: Vec<crate::pubsub::Push>,
 }
 
 impl From<Reply> for Effects {
@@ -749,8 +748,24 @@ impl ValueSnapshot {
         let mut deadlines = HashDeadlines::new();
         let mut bytes = 0;
         let mut mutations = ROOT_MUTATIONS;
-        for _ in 0..count {
-            let (field, child) = scan.next().await?.ok_or(StorageError::Format)?;
+        let mut seen = 0;
+        let stream = matches!(value, Value::Stream(_));
+        while let Some((field, child)) = scan.next().await? {
+            if stream && crate::streams::is_group_field(&field) {
+                if destination.is_none() {
+                    return Ok(Err(Reply::error(
+                        "ERR Kvslate DUMP cannot encode stream consumer groups",
+                    )));
+                }
+            } else {
+                seen += 1;
+                if seen > count {
+                    return Err(StorageError::Format);
+                }
+            }
+            if rows.len() == work.rows as usize {
+                return Ok(Err(value_work_limit()));
+            }
             let deadline = if timed {
                 txn.hash_field_deadline(source, generation, &field).await?
             } else {
@@ -776,7 +791,7 @@ impl ValueSnapshot {
             }
             rows.push((field, child));
         }
-        if scan.next().await?.is_some() {
+        if seen != count {
             return Err(StorageError::Format);
         }
         let value = if timed {

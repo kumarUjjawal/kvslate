@@ -1,4 +1,8 @@
+import select
+import sys
 import tempfile
+
+from .waiters import QUEUED, null as wait_null, parked
 
 from wire_checks.runner import Client, compare, daemon, frame, reference
 
@@ -309,8 +313,7 @@ def nonblocking_read(actual, expected, server, proto):
         check(expected, WRONG_TYPE if server == "redis" else (
             null if cursor == "$" else (b"-", b"ERR Invalid argument: " + WRONG_TYPE[1])
         ), *args)
-    check(actual, (b"-", b"ERR Kvslate XREAD BLOCK is unsupported"),
-          "XREAD", "BLOCK", "1", "STREAMS", a, "$")
+    check(actual, null, "XREAD", "BLOCK", "1", "STREAMS", a, "$")
     blocked = (b"$", None) if proto == 2 and server == "kvrocks" else null
     check(expected, blocked, "XREAD", "BLOCK", "1", "STREAMS", a, "$")
     check(actual, array(bulk(b), bulk(a)), "COMMAND", "GETKEYS", "XREAD", "COUNT", 1,
@@ -598,6 +601,83 @@ def stream_hooks():
 
 
 
+def blocking_xread(address, server, protocol):
+    rocks = server == "kvrocks"
+    a, b, wrong = (f"xblock:{protocol}:{key}" for key in ("a", "b", "wrong"))
+    def result(*pairs):
+        if server == "redis" and protocol == 3:
+            return b"%", [(bulk(key), entries) for key, entries in pairs]
+        return array(*(array(bulk(key), entries) for key, entries in pairs))
+
+    with Client(address) as first, Client(address) as second, Client(address) as producer:
+        for client in (first, second, producer):
+            client.command("HELLO", protocol)
+        producer.command("DEL", a, b, wrong)
+        assert producer.command("XADD", a, "1-0", "f", "old") == bulk("1-0")
+        assert first.command("XREAD", "BLOCK", 0, "STREAMS", a, 0) == result(
+            (a, array(entry("1-0", "f", "old")))
+        )
+        assert first.command("XREAD", "BLOCK", 1, "STREAMS", a, "$") == wait_null(protocol, rocks)
+        assert first.command("XREAD", "BLOCK", -1, "STREAMS", a, "$") == (
+            b"-", b"ERR timeout is negative"
+        )
+        producer.command("SET", wrong, "value")
+        want = (b"-", b"ERR Invalid argument: " + WRONG_TYPE[1]) if rocks else WRONG_TYPE
+        assert first.command("XREAD", "BLOCK", 10, "STREAMS", wrong, 0) == want
+
+        parked(first, ("XREAD", "COUNT", 1, "BLOCK", 0, "STREAMS", b, a, "$", "$"), ("ECHO", "next"))
+        parked(second, ("XREAD", "BLOCK", 0, "STREAMS", a, "1-0"))
+        assert producer.command("XADD", a, "2-0", "f", "new") == bulk("2-0")
+        assert first.reply() == result((a, array(entry("2-0", "f", "new"))))
+        if rocks:
+            assert not select.select([first.sock], [], [], 0.1)[0]
+            first.sock.sendall(frame("PING"))
+        assert first.reply() == bulk("next")
+        if rocks:
+            assert first.reply() == (b"+", b"PONG")
+        assert second.reply() == result((a, array(entry("2-0", "f", "new"))))
+
+        parked(first, ("XREAD", "BLOCK", 0, "STREAMS", b, "$"))
+        assert producer.command("XADD", b, "1-0", "f", "missing-start") == bulk("1-0")
+        assert first.reply() == result((b, array(entry("1-0", "f", "missing-start"))))
+
+        assert first.command("WATCH", a) == OK
+        assert first.command("MULTI") == OK
+        assert first.command("XREAD", "BLOCK", 0, "STREAMS", a, "$") == QUEUED
+        assert first.command("EXEC") == array(wait_null(protocol))
+        assert first.command("WATCH", a) == OK
+        assert first.command("MULTI") == OK
+        assert first.command("XREAD", "BLOCK", 0, "STREAMS", a, "$") == QUEUED
+        producer.command("XADD", a, "3-0", "f", "watch")
+        assert first.command("EXEC") == wait_null(protocol, rocks)
+
+
+def check_blocking_xread():
+    with tempfile.TemporaryDirectory() as data:
+        with daemon(data) as (writer, address):
+            for protocol in (2, 3):
+                blocking_xread(address, "kvslate", protocol)
+            with Client(address) as peer, Client(address) as producer:
+                assert producer.command("XADD", "last", "1-0", "f", "durable") == bulk("1-0")
+                parked(peer, ("XREAD", "BLOCK", 0, "STREAMS", "last", "$"))
+                assert producer.command("XREAD", "BLOCK", 1, "STREAMS", *[f"k{i}" for i in range(33)], *([0] * 33)) == (
+                    b"-", b"ERR Kvslate blocking key limit"
+                )
+                writer.kill()
+                writer.wait()
+                assert peer.sock.recv(1) == b""
+        with daemon(data) as (_, address), Client(address) as peer:
+            assert peer.command("XREAD", "BLOCK", 1, "STREAMS", "last", 0) == array(
+                array(bulk("last"), array(entry("1-0", "f", "durable")))
+            )
+            assert peer.command("XREAD", "BLOCK", 1, "STREAMS", "last", "$") == wait_null(2)
+    for server in ("redis", "kvrocks"):
+        with reference(server) as endpoint:
+            for protocol in (2, 3):
+                blocking_xread(endpoint, server, protocol)
+    print("blocking XREAD: both pins and protocols, cursor capture, fan-out, EXEC and SIGKILL passed")
+
+
 def main():
     for server, version in (("kvrocks", "2.17.0"), ("redis", "7.2.17")):
         for proto in (2, 3):
@@ -617,4 +697,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] != ["--blocking"]:
+        main()
+    check_blocking_xread()

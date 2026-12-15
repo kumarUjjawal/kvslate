@@ -631,7 +631,7 @@ with redis.Redis(host=os.environ["PILOT_HOST"], port=int(os.environ["PILOT_PORT"
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="migration rehearsal", description=__doc__)
     parser.add_argument("--keys", type=int, default=100_000)
     parser.add_argument("--seed", type=int, default=20261214)
     parser.add_argument("--importer", type=Path, help="also run the Rust inspect pass")

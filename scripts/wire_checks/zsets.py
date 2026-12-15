@@ -1,3 +1,8 @@
+import sys
+import tempfile
+
+from .runner import Client, daemon, reference
+from .waiters import OK, QUEUED, null, parked, wrong_type
 VECTORS = [
     ('ZADD', 'z', 1, 'a', 1, b'\xff', 1, b'\x00', -3, '', 1, 'a'),
     ('ZRANGE', 'z', 0, -1, 'WITHSCORES'),
@@ -931,11 +936,99 @@ def check_geo():
         print(f"zsets geo: {server} typed differential, exact hashes, distance tolerances and SIGKILL reopen passed")
 
 
+def blocking_zsets(address, server, protocol):
+    rocks = server == "kvrocks"
+    a, b, bad = (f"zblock:{protocol}:{name}".encode() for name in ("a", "b", "bad"))
+    array = lambda *parts: (b"*", list(parts))
+    bulk = lambda value: (b"$", value)
+    score = lambda value: (b",", float(value)) if protocol == 3 else bulk(str(value).encode())
+    def multi(key, *items):
+        pairs = [(bulk(member), score(value)) for member, value in items]
+        return array(bulk(key), array(*(part for pair in pairs for part in pair))
+                     if rocks else array(*(array(*pair) for pair in pairs)))
+
+    with Client(address) as first, Client(address) as second, Client(address) as producer:
+        for client in (first, second, producer):
+            client.command("HELLO", protocol)
+        producer.command("DEL", a, b, bad)
+        producer.command("ZADD", a, 1.25, b"a\x00", 3, "end")
+        producer.command("ZADD", b, 5, "first", 6, b"last\xff")
+        assert first.command("BZPOPMIN", a, b, 1) == array(bulk(a), bulk(b"a\x00"), score(1.25))
+        assert first.command("BZPOPMAX", a, b, 1) == array(bulk(a), bulk(b"end"), score(3))
+        assert first.command("BZMPOP", 1, 2, a, b, "MAX", "COUNT", 2) == multi(b, (b"last\xff", 6), (b"first", 5))
+        producer.command("SET", bad, "wrong")
+        assert first.command("BZPOPMIN", bad, b, 1) == wrong_type(server)
+        assert first.command("BZPOPMAX", bad, b, 1) == wrong_type(server)
+        assert first.command("BZMPOP", 1, 2, bad, b, "MIN") == wrong_type(server)
+        assert first.command("BZPOPMIN", a, ".01") == null(protocol)
+        assert first.command("BZPOPMAX", a, "1e-2") == null(protocol)
+        assert first.command("BZMPOP", ".01", 1, a, "MIN") == null(protocol, rocks)
+        assert first.command("WATCH", a) == OK
+        assert first.command("MULTI") == OK
+        assert first.command("BZPOPMIN", a, 0) == QUEUED
+        assert first.command("BZPOPMAX", a, 0) == QUEUED
+        assert first.command("BZMPOP", 0, 1, a, "MAX") == QUEUED
+        assert first.command("EXEC") == array(null(protocol), null(protocol), null(protocol, rocks))
+        assert first.command("WATCH", a) == OK
+        assert first.command("MULTI") == OK
+        assert first.command("BZPOPMAX", a, 0) == QUEUED
+        producer.command("ZADD", a, 1, "watched")
+        assert first.command("EXEC") == null(protocol, rocks)
+        assert producer.command("ZREM", a, "watched") == (b":", 1)
+        parked(first, ("BZPOPMIN", a, b, 0), ("ECHO", "next"))
+        parked(second, ("BZPOPMAX", b, a, 0))
+        assert producer.command("ZADD", b, 1, "one", 2, "two") == (b":", 2)
+        assert first.reply() == array(bulk(b), bulk(b"one"), score(1))
+        assert first.reply() == bulk(b"next")
+        assert second.reply() == array(bulk(b), bulk(b"two"), score(2))
+        parked(first, ("BZMPOP", 0, 2, b, a, "MIN", "COUNT", 2))
+        assert producer.command("ZADD", a, 1, "one", 2, "two") == (b":", 2)
+        assert first.reply() == multi(a, (b"one", 1), (b"two", 2))
+        with Client(address) as gone:
+            parked(gone, ("BZPOPMAX", a, 0))
+        parked(second, ("BZPOPMAX", a, 0))
+        producer.command("ZADD", a, 3, "connected")
+        assert second.reply() == array(bulk(a), bulk(b"connected"), score(3))
+
+
+def check_blocking_zsets():
+    with tempfile.TemporaryDirectory() as data, daemon(data) as (_, address):
+        for protocol in (2, 3):
+            blocking_zsets(address, "kvslate", protocol)
+        for server in ("redis", "kvrocks"):
+            with reference(server) as endpoint:
+                for protocol in (2, 3):
+                    blocking_zsets(endpoint, server, protocol)
+    with tempfile.TemporaryDirectory() as data:
+        with daemon(data) as (writer, address), Client(address) as peer, Client(address) as waiter:
+            for offset in range(0, 4097, 250):
+                pairs = [part for i in range(offset, min(offset + 250, 4097)) for part in (i, f"m{i:04}")]
+                peer.command("ZADD", "big", *pairs)
+            assert peer.command("BZMPOP", 1, 1, "big", "MIN", "COUNT", 4097)[0] == b"-"
+            assert peer.command("ZCARD", "big") == (b":", 4097)
+            assert peer.command("ZADD", "small", 1, "consumed", 2, "keep") == (b":", 2)
+            assert peer.command("BZPOPMIN", "small", 1)[1][1] == (b"$", b"consumed")
+            parked(waiter, ("BZPOPMIN", "absent", 0))
+            writer.kill()
+            writer.wait()
+            assert waiter.sock.recv(1) == b""
+        with daemon(data) as (_, address), Client(address) as peer:
+            assert peer.command("ZCARD", "big") == (b":", 4097)
+            assert peer.command("ZSCORE", "small", "consumed") == (b"$", None)
+            assert peer.command("ZSCORE", "small", "keep") == (b"$", b"2")
+            assert peer.command("BZPOPMIN", "absent", ".01") == null(2)
+    print("blocking sorted sets: both pins and protocols, FIFO, EXEC, limits and SIGKILL passed")
+
+
 if __name__ == "__main__":
-    check_scans()
-    check_members()
-    check_ranges()
-    check_pops()
-    check_algebra()
-    check_migration()
-    check_geo()
+    if sys.argv[1:] == ["--blocking"]:
+        check_blocking_zsets()
+    else:
+        check_scans()
+        check_members()
+        check_ranges()
+        check_pops()
+        check_algebra()
+        check_migration()
+        check_geo()
+        check_blocking_zsets()

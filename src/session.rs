@@ -14,6 +14,7 @@ use crate::command::scans::ScanCommand;
 use crate::command::{self, Command};
 use crate::engine::{Engine, Job};
 use crate::keyspace::Access;
+use crate::pubsub::{Inbox, Registry};
 use crate::resp::{MAX_FRAME, Protocol, Reply};
 use crate::telemetry::{Diagnostics, Traffic};
 use crate::transaction::{Batch, Queued, WatchedKey};
@@ -238,6 +239,7 @@ impl Transaction {
 pub(crate) struct Session {
     id: i64,
     pub(crate) protocol: Protocol,
+    pubsub: Arc<Registry>,
     user: Option<User>,
     selected_db: u64,
     connections: Arc<Connections>,
@@ -258,7 +260,8 @@ impl Session {
         connections: Arc<Connections>,
         address: SocketAddr,
         local_address: SocketAddr,
-    ) -> (Self, watch::Receiver<()>) {
+        pubsub: Arc<Registry>,
+    ) -> (Self, watch::Receiver<()>, Inbox) {
         let user = password.is_none().then_some(User::Default);
         let properties = ClientProperties {
             user,
@@ -266,6 +269,7 @@ impl Session {
             ..ClientProperties::default()
         };
         let (kill, killed) = watch::channel(());
+        let inbox = pubsub.attach(id, kill.clone());
         let now = Instant::now();
         connections.clients.lock().unwrap().insert(
             id,
@@ -282,6 +286,7 @@ impl Session {
             Self {
                 id,
                 protocol: Protocol::default(),
+                pubsub,
                 user,
                 selected_db: 0,
                 password,
@@ -295,6 +300,7 @@ impl Session {
                 watched: Vec::new(),
             },
             killed,
+            inbox,
         )
     }
 
@@ -345,6 +351,7 @@ impl Session {
 
     fn set_user(&mut self, user: User) {
         if self.user != Some(user) {
+            self.pubsub.clear(self.id);
             self.watched.clear();
             self.selected_db = 0;
         }
@@ -396,6 +403,20 @@ impl Session {
         use ConnectionCommand::*;
         if self.user.is_none() && !matches!(cmd, Connection(Auth(_) | Hello(_) | Quit | Reset)) {
             return Some((Reply::error("NOAUTH Authentication required."), false));
+        }
+        let subscribed_resp2 = self.protocol == Protocol::Resp2 && self.pubsub.subscribed(self.id);
+        if subscribed_resp2 && !matches!(cmd, Subscription(_) | Connection(Ping(_) | Quit | Reset))
+        {
+            let name = match &cmd {
+                PubSub(action) => action.subcommand().unwrap_or(name),
+                _ => name,
+            };
+            return Some((
+                Reply::error(format!(
+                    "ERR Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+                )),
+                false,
+            ));
         }
         let access = self.access();
         let cmd = match cmd {
@@ -480,12 +501,25 @@ impl Session {
                 }
             }
             Connection(Watch(keys)) => self.watch(keys, size, engine).await?,
-            Connection(Quit) => return Some((Reply::Simple("OK"), true)),
+            Connection(Quit) => {
+                self.pubsub.clear(self.id);
+                return Some((Reply::Simple("OK"), true));
+            }
             Connection(Reset) => self.reset(),
             cmd => match &mut self.transaction {
                 Some(transaction) => {
                     let queued = match cmd {
                         Data(command) => Queued::Data(command),
+                        PubSub(action) => Queued::PubSub(action),
+                        Script(request) => Queued::Script(request),
+                        Subscription(command) => {
+                            transaction.dirty = true;
+                            let name = command.name().to_ascii_uppercase();
+                            return Some((
+                                Reply::error(format!("ERR {name} inside MULTI is not allowed")),
+                                false,
+                            ));
+                        }
                         Connection(Time) => Queued::Time,
                         Connection(Registry(query)) => Queued::Command(query),
                         Scan(ScanCommand::Scan(scan)) if scan.supports_exec() => Queued::Scan(scan),
@@ -526,6 +560,10 @@ impl Session {
                     }
                     Connection(Auth(args)) => self.auth(&args, size, engine).await,
                     Connection(Hello(args)) => self.hello(&args, size, engine).await,
+                    Connection(Ping(message)) if subscribed_resp2 => Reply::Array(vec![
+                        Reply::bulk("pong"),
+                        Reply::bulk(message.unwrap_or_default()),
+                    ]),
                     Connection(Ping(message)) => ping(message),
                     Connection(Time) => connection::time(),
                     Connection(Info(sections)) => self.traffic().info(
@@ -533,6 +571,7 @@ impl Session {
                         self.connections.clients.lock().unwrap().len(),
                         crate::server::MAX_CONNECTIONS,
                         self.diagnostics().monitor_count(),
+                        self.pubsub.slow_disconnects.load(Relaxed),
                     ),
                     Connection(Echo(value)) => Reply::bulk(value),
                     Connection(Select(db)) => self.select(&db),
@@ -545,7 +584,7 @@ impl Session {
                     }
                     Connection(Client(command)) => self.client(command),
                     Connection(Registry(query)) => query.reply(),
-                    Data(command::DataCommand::Blocking(command)) => {
+                    Data(command::DataCommand::Blocking(command)) if command.may_park() => {
                         engine
                             .execute_in(
                                 Job::Wait {
@@ -560,6 +599,20 @@ impl Session {
                             .await?
                     }
                     Data(command) => engine.execute_in(command, size, access).await?,
+                    PubSub(action) => engine.execute_in(Job::PubSub(action), size, access).await?,
+                    Script(command::scripting::Request::Kill) => {
+                        engine.scripting.kill(crate::pubsub::scope(access))
+                    }
+                    Script(request) => {
+                        engine
+                            .execute_in(Job::Script(request), size, access)
+                            .await?
+                    }
+                    Subscription(command) => {
+                        engine
+                            .execute_in(Job::Subscription(self.id, command), size, access)
+                            .await?
+                    }
                     Scan(ScanCommand::Scan(scan)) => {
                         engine.execute_in(Job::Scan(scan), size, access).await?
                     }
@@ -609,6 +662,7 @@ impl Session {
     }
 
     fn reset(&mut self) -> Reply {
+        self.pubsub.clear(self.id);
         self.protocol = Protocol::default();
         self.selected_db = 0;
         self.user = self.password.is_none().then_some(User::Default);
@@ -865,6 +919,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.pubsub.detach(self.id);
         self.connections.clients.lock().unwrap().remove(&self.id);
     }
 }

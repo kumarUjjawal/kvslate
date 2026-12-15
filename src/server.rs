@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::engine::{Engine, WORK_BUDGET};
+use crate::pubsub::{Delivery, Inbox, QUEUE_ENTRIES};
 use crate::resp::{Decoder, MAX_FRAME, MAX_REPLY, Protocol, Reply};
 use crate::session::{Connections, Session};
 use crate::storage;
@@ -139,11 +140,25 @@ async fn accept_connection(
             _ = drain.changed() => return Ok(()),
             accepted = tokio::time::timeout(WRITE_BUDGET, tls.accept(stream)) => accepted??,
         };
-        let (session, killed) = Session::new(id, password, directory, address, local);
-        run_connection(stream, engine, session, drain, killed).await
+        let (session, killed, inbox) = Session::new(
+            id,
+            password,
+            directory,
+            address,
+            local,
+            engine.pubsub.clone(),
+        );
+        run_connection(stream, engine, session, drain, killed, inbox).await
     } else {
-        let (session, killed) = Session::new(id, password, directory, address, local);
-        run_connection(stream, engine, session, drain, killed).await
+        let (session, killed, inbox) = Session::new(
+            id,
+            password,
+            directory,
+            address,
+            local,
+            engine.pubsub.clone(),
+        );
+        run_connection(stream, engine, session, drain, killed, inbox).await
     }
 }
 
@@ -153,6 +168,7 @@ async fn run_connection(
     session: Session,
     drain: watch::Receiver<bool>,
     mut killed: watch::Receiver<()>,
+    inbox: Inbox,
 ) -> io::Result<()> {
     tokio::select! {
         biased;
@@ -161,7 +177,7 @@ async fn run_connection(
                 std::future::pending::<()>().await;
             }
         } => Ok(()),
-        result = connection(stream, engine, session, drain) => result,
+        result = connection(stream, engine, session, drain, inbox) => result,
     }
 }
 
@@ -170,6 +186,7 @@ async fn connection(
     engine: Engine,
     mut session: Session,
     mut drain: watch::Receiver<bool>,
+    mut inbox: Inbox,
 ) -> io::Result<()> {
     let mut monitor = None;
     let mut decoder = Decoder::default();
@@ -192,6 +209,11 @@ async fn connection(
                         continue;
                     }
                     read = stream.read(&mut chunk) => read?,
+                    push = inbox.recv() => {
+                        let written = write_delivery(&mut stream, push, session.protocol).await?;
+                        session.traffic().output_bytes.fetch_add(written as u64, Relaxed);
+                        continue;
+                    }
                 };
                 if count == 0 {
                     return Ok(());
@@ -231,6 +253,11 @@ async fn connection(
                     _ = drain.changed() => return Ok(()),
                     () = &mut waiting => break,
                     read = stream.read(&mut chunk[..capacity]) => read?,
+                    push = inbox.recv() => {
+                        let written = write_delivery(&mut stream, push, session.protocol).await?;
+                        session.traffic().output_bytes.fetch_add(written as u64, Relaxed);
+                        continue;
+                    }
                 };
                 if count == 0 {
                     return Ok(());
@@ -258,37 +285,55 @@ async fn connection(
         }
         let started = std::time::Instant::now();
         let can_park = session.may_block(&args[0]);
+        let protocol = session.protocol;
         let mut buffered_bytes = 0;
-        let result = if can_park {
+        let mut push_bytes = 0;
+        let response = {
             let handling = session.handle(args, size, &engine);
             tokio::pin!(handling);
             loop {
-                // Keep reading while parked so a disconnected client releases its waiter.
-                // Buffered commands still run in normal pipeline order after the reply.
+                // Observe disconnect while parked and preserve pipeline order.
                 let capacity = (MAX_FRAME.saturating_sub(input.len()) + 1).min(chunk.len());
-                let count = tokio::select! {
+                tokio::select! {
                     biased;
-                    _ = drain.changed() => return Ok(()),
-                    result = &mut handling => break result,
-                    read = stream.read(&mut chunk[..capacity]) => read?,
-                };
-                if count == 0 || input.len() + count > MAX_FRAME {
-                    return Ok(());
+                    _ = drain.changed(), if can_park => return Ok(()),
+                    reply = &mut handling => break reply,
+                    read = stream.read(&mut chunk[..capacity]), if can_park => {
+                        let count = read?;
+                        if count == 0 || input.len() + count > MAX_FRAME {
+                            return Ok(());
+                        }
+                        buffered_bytes += count as u64;
+                        input.extend_from_slice(&chunk[..count]);
+                    }
+                    push = inbox.recv() => push_bytes += write_delivery(&mut stream, push, protocol).await?,
                 }
-                buffered_bytes += count as u64;
-                input.extend_from_slice(&chunk[..count]);
             }
-        } else {
-            session.handle(args, size, &engine).await
         };
         session
             .traffic()
             .input_bytes
             .fetch_add(buffered_bytes, Relaxed);
-        let Some((reply, stop)) = result else {
+        session
+            .traffic()
+            .output_bytes
+            .fetch_add(push_bytes as u64, Relaxed);
+        let Some((reply, stop)) = response else {
             return Ok(());
         };
         session.complete_command(started.elapsed());
+        // A command's own pushes precede its normal reply. Limit each pass
+        // so a continuously publishing peer cannot starve pipelined commands.
+        for _ in 0..QUEUE_ENTRIES {
+            let Some(push) = inbox.try_recv() else {
+                break;
+            };
+            let written = write_delivery(&mut stream, push, session.protocol).await?;
+            session
+                .traffic()
+                .output_bytes
+                .fetch_add(written as u64, Relaxed);
+        }
         if session.monitoring {
             if monitor.is_none() {
                 monitor = Some(session.diagnostics().subscribe());
@@ -296,7 +341,7 @@ async fn connection(
         } else {
             monitor = None;
         }
-        if !session.suppress_reply {
+        if !session.suppress_reply && reply != Reply::Silent {
             let written = write_reply(&mut stream, &reply, session.protocol, WRITE_BUDGET).await?;
             session
                 .traffic()
@@ -325,8 +370,28 @@ async fn write_reply(
     protocol: Protocol,
     budget: Duration,
 ) -> io::Result<usize> {
+    write_replies(out, std::slice::from_ref(reply), protocol, budget).await
+}
+
+async fn write_delivery(
+    out: &mut (impl AsyncWrite + Unpin),
+    delivery: Delivery,
+    protocol: Protocol,
+) -> io::Result<usize> {
+    // Retain the byte permit until the entire queued item is written.
+    write_replies(out, &delivery.frames, protocol, WRITE_BUDGET).await
+}
+
+async fn write_replies(
+    out: &mut (impl AsyncWrite + Unpin),
+    replies: &[Reply],
+    protocol: Protocol,
+    budget: Duration,
+) -> io::Result<usize> {
     let mut encoded = Vec::new();
-    reply.encode(&mut encoded, protocol);
+    for reply in replies {
+        reply.encode(&mut encoded, protocol);
+    }
     if encoded.len() > MAX_REPLY {
         return Err(io::Error::other("response exceeds limit"));
     }

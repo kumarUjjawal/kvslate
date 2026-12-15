@@ -54,9 +54,14 @@ class Client:
             return tag, None
         if tag == b"%":
             return tag, [(self.reply(), self.reply()) for _ in range(int(body))]
-        if tag in (b"*", b"~"):
+        if tag in (b"*", b"~", b">"):
             count = int(body)
             return tag, None if count < 0 else [self.reply() for _ in range(count)]
+        if tag == b"#":
+            assert body in (b"t", b"f"), line
+            return tag, body == b"t"
+        if tag == b"(":
+            return tag, body
         if tag == b",":
             return tag, float(body)
         if tag == b":":

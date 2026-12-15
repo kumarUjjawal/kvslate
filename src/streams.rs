@@ -1,3 +1,7 @@
+mod groups;
+
+pub(crate) use groups::{is_group_field, read_group};
+
 use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -107,6 +111,11 @@ pub(crate) async fn evaluate(
     if matches!(command, StreamCommand::Range { count: Some(0), .. }) {
         return Ok(Reply::Bulk(None).into());
     }
+    if let StreamCommand::Group(command) = command {
+        return Ok(groups::evaluate(txn, key, *command, now, work)
+            .await?
+            .into());
+    }
     let previous = txn.get_root(key).await?;
     let live = previous.as_ref().filter(|root| root.is_live(now));
     let metadata = match live.map(|root| &root.value) {
@@ -172,7 +181,7 @@ pub(crate) async fn evaluate(
             Some(metadata) => stream.info(metadata, full, work).await?,
             None => Reply::error("ERR no such key"),
         },
-        StreamCommand::Read { .. } => unreachable!(),
+        StreamCommand::Read { .. } | StreamCommand::Group(_) => unreachable!(),
     };
     Ok(reply.into())
 }
@@ -460,6 +469,16 @@ impl Stream<'_> {
                 info.push((Reply::bulk(label), entry));
             }
         }
+        match groups::info(self, metadata, full, work).await? {
+            Reply::Array(groups) if !groups.is_empty() => {
+                info.push((Reply::bulk("groups"), Reply::Array(groups)));
+            }
+            Reply::Integer(count) if count > 0 => {
+                info.push((Reply::bulk("groups"), Reply::Integer(count)));
+            }
+            Reply::Error(error) => return Ok(Reply::Error(error)),
+            _ => {}
+        }
         let reply = Reply::Map(info);
         if reply.encoded_upper_bound() > budget {
             return Ok(reply_limit());
@@ -552,6 +571,35 @@ impl Stream<'_> {
         }
         Ok(Reply::Integer(metadata.count as i64))
     }
+}
+
+pub(crate) async fn blocking_read(
+    txn: &Txn,
+    keys: &[Bytes],
+    after: &mut [Option<Id>],
+    count: Option<u64>,
+    now: i64,
+    work: &mut WorkBudget,
+) -> Result<Reply, StorageError> {
+    // Resolve each '$' from the first ordered snapshot, including missing streams.
+    for (key, threshold) in keys.iter().zip(after.iter_mut()) {
+        if threshold.is_none() {
+            let last = match txn.load_live(key, now).await?.map(|root| root.value) {
+                Some(Value::Stream(stream)) => stream.last_generated,
+                None => Id::MIN,
+                _ => return Ok(wrong_type()),
+            };
+            *threshold = Some(last);
+        }
+    }
+    read(
+        txn,
+        keys.iter().zip(after).map(|(key, id)| (key.as_ref(), *id)),
+        count,
+        now,
+        work,
+    )
+    .await
 }
 
 async fn read<'a>(

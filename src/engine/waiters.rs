@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use tokio::sync::oneshot;
+
 use super::{Job, Request};
 use crate::resp::Reply;
 use crate::storage::RootChanges;
@@ -20,19 +22,19 @@ struct Parked {
     request: Request,
     epoch: u64,
     ready_at: Option<u64>,
+    observed_at: u64,
 }
 
 impl Waiters {
-    pub(super) fn park(&mut self, mut request: Request, epoch: u64) {
+    pub(super) fn has_capacity(&self, size: usize) -> bool {
+        self.entries.len() < MAX_WAITERS && self.bytes + size <= MAX_WAIT_BYTES
+    }
+
+    pub(super) fn park(&mut self, mut request: Request, epoch: u64, observed_at: u64) {
         if request.response.is_closed() {
             return;
         }
-        if self.entries.len() == MAX_WAITERS || self.bytes + request.size > MAX_WAIT_BYTES {
-            let _ = request
-                .response
-                .send(Reply::error("TRYAGAIN Kvslate waiter limit"));
-            return;
-        }
+        debug_assert!(self.has_capacity(request.size));
         let Job::Wait { ticket, .. } = &mut request.command else {
             unreachable!();
         };
@@ -49,6 +51,7 @@ impl Waiters {
                 request,
                 epoch,
                 ready_at: None,
+                observed_at,
             },
         );
     }
@@ -88,37 +91,57 @@ impl Waiters {
         Some(entry.request)
     }
 
-    pub(super) fn clean_up(&mut self, now: Instant) {
+    pub(super) fn clean_up(&mut self, now: Instant, durable: u64) {
         let expired: Vec<_> = self
             .entries
-            .iter()
+            .iter_mut()
             .filter_map(|(&id, entry)| {
                 let request = &entry.request;
                 let Job::Wait { deadline, .. } = &request.command else {
                     unreachable!();
                 };
-                (request.response.is_closed() || deadline.is_some_and(|at| at <= now)).then_some(id)
+                if request.response.is_closed() {
+                    return Some(id);
+                }
+                if deadline.is_some_and(|at| at <= now) {
+                    // Once timeout wins, no readiness event may revive this waiter.
+                    entry.ready_at = None;
+                    if durable >= entry.observed_at {
+                        return Some(id);
+                    }
+                }
+                None
             })
             .collect();
         for id in expired {
-            self.complete(id, false);
+            if let Some(request) = self.take(id) {
+                let Job::Wait { command, .. } = request.command else {
+                    unreachable!();
+                };
+                let _ = request.response.send(command.timeout_reply());
+            }
         }
     }
 
-    pub(super) fn unblock(&mut self, client_id: i64, as_error: bool) -> bool {
-        let id = self.entries.iter().find_map(|(&id, entry)| {
-            let Job::Wait { client, .. } = &entry.request.command else {
+    pub(super) fn unblock(
+        &mut self,
+        client_id: i64,
+        as_error: bool,
+    ) -> Option<(oneshot::Sender<Reply>, Reply, u64)> {
+        let now = Instant::now();
+        let (&id, waiter) = self.entries.iter().find(|(_, entry)| {
+            let Job::Wait {
+                client, deadline, ..
+            } = &entry.request.command
+            else {
                 unreachable!();
             };
-            (*client == client_id).then_some(id)
-        });
-        id.is_some_and(|id| self.complete(id, as_error))
-    }
-
-    fn complete(&mut self, id: u64, as_error: bool) -> bool {
-        let Some(request) = self.take(id) else {
-            return false;
-        };
+            *client == client_id
+                && !entry.request.response.is_closed()
+                && deadline.is_none_or(|at| at > now)
+        })?;
+        let sequence = waiter.observed_at;
+        let request = self.take(id)?;
         let Job::Wait { command, .. } = request.command else {
             unreachable!();
         };
@@ -127,6 +150,6 @@ impl Waiters {
         } else {
             command.timeout_reply()
         };
-        request.response.send(reply).is_ok()
+        Some((request.response, reply, sequence))
     }
 }

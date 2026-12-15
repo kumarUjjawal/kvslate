@@ -417,6 +417,7 @@ pub(crate) async fn blocking_list(
                 };
                 pop(&candidate, span, *left, count.unwrap_or(1), shape, work).await
             }
+            _ => unreachable!("expected a blocking list command"),
         };
     }
     Ok(Reply::NullArray)

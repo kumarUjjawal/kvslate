@@ -646,3 +646,61 @@ async fn json_format_survives_epoch_activation_and_collection_writes() {
         db.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn group_rows_and_format_marker_commit_together() {
+    let db = Db::open("stream-group-format", Arc::new(InMemory::new()))
+        .await
+        .unwrap();
+    initialize(&db, BUDGET).await.unwrap();
+    let txn = Txn::begin(&db).unwrap();
+    txn.rotate_epoch(0).await.unwrap();
+    let generation = txn.allocate_generation().await.unwrap();
+    let mut metadata = crate::streams::Metadata::default();
+    metadata.generation = generation;
+    let root = Root {
+        deadline: None,
+        value: Value::Stream(metadata),
+    };
+    txn.replace_root(b"stream", None, Some(&root)).unwrap();
+    txn.commit().await.unwrap();
+
+    let old_marker = [codec::STREAM_FORMAT, EPOCH_FORMAT];
+    let new_marker = [codec::STREAM_FORMAT, EPOCH_FORMAT, STREAM_GROUPS_FORMAT];
+    for commit in [false, true] {
+        let txn = Txn::begin(&db).unwrap();
+        txn.require_format(STREAM_GROUPS_FORMAT);
+        txn.put_field(
+            b"stream",
+            generation,
+            b"ggroup",
+            Bytes::from_static(&[1; 25]),
+        )
+        .unwrap();
+        if commit {
+            txn.commit().await.unwrap();
+        } else {
+            drop(txn);
+        }
+        let current = Txn::begin(&db).unwrap();
+        assert_eq!(
+            current.inner.get(FORMAT).await.unwrap().unwrap(),
+            if commit {
+                &new_marker[..]
+            } else {
+                &old_marker[..]
+            }
+        );
+        assert_eq!(
+            current
+                .get_field(b"stream", generation, b"ggroup")
+                .await
+                .unwrap()
+                .is_some(),
+            commit
+        );
+    }
+    assert!(known_format(&new_marker));
+    assert!(!known_format(&[STREAM_GROUPS_FORMAT]));
+    db.close().await.unwrap();
+}
