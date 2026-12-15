@@ -12,8 +12,6 @@ Use another system if your application needs Redis replication, Sentinel, cluste
 
 Kvslate is a preview. There is no stable release. The project supports the `main` branch.
 
-Local tests and scoped Sydney S3 tests passed. The cloud preview still needs an adopter workload and acceptance limits. [Cloud preview evidence](docs/evidence/cloud-preview.md#outstanding-preview-gates)
-
 The [compatibility roadmap](docs/plans/kvrocks-coverage.md) lists planned commands. The [LunaTV report](docs/evidence/lunatv-pilot.md) describes one application rehearsal.
 
 See the [documentation index](docs/README.md) for design, runbooks and test results.
