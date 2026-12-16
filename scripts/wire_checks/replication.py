@@ -17,7 +17,8 @@ from pathlib import Path
 
 from tls_fixture import fixture
 
-from .runner import ROOT, Client, DEFAULT_BINARY, admin, daemon, fixture_env, frame, published_container_address
+from .connection import standalone_command_queries
+from .runner import ROOT, Client, DEFAULT_BINARY, admin, daemon, fixture_env, frame, published_container_address, reference
 
 OK = (b"+", b"OK")
 READONLY = (b"-", b"READONLY You can't write against a read only replica.")
@@ -201,6 +202,142 @@ def primary_wire(actual, expected, protocol):
         assert len(fields[b"master_replid"]) == 40
 
 
+def standalone_wire(binary):
+    zero = (b":", 0)
+    pong = (b"+", b"PONG")
+    queued = (b"+", b"QUEUED")
+    disabled = (b"-", b"ERR This instance has cluster support disabled")
+    aborted = (b"-", b"EXECABORT Transaction discarded because of previous errors.")
+    invalid_arity = (b"-", b"ERR wrong number of arguments for 'cluster|info' command")
+    vectors = [
+        (("REPLICAOF", "nO", "ONE"), OK),
+        (("SLAVEOF", "NO", "one"), OK),
+        (("WAIT", 0, 0), zero),
+        (("WAIT", 0, 30_000), zero),
+        (("WAIT", -1, 30_000), zero),
+        (("WAIT", 0, -1), (b"-", b"ERR timeout is negative")),
+        (("WAIT", 0, "bad"), (b"-", b"ERR timeout is not an integer or out of range")),
+        (("WAIT", 0, 2**63 - 1), (b"-", b"ERR timeout is out of range")),
+        (("CLUSTER", "INFO"), disabled),
+        (("CLUSTER", "HELP"), disabled),
+        (("CLUSTER", "ADDSLOTS", 1), disabled),
+        (("CLUSTER", "KEYSLOT", "key"), disabled),
+        (("READONLY",), disabled),
+        (("READWRITE",), disabled),
+        (("ASKING",), disabled),
+    ]
+
+    def pipeline(client, commands):
+        client.sock.sendall(b"".join(frame(*args) for args in commands))
+        return [client.reply() for _ in commands]
+
+    def cases(address, protocol, password, local):
+        with Client(address) as c:
+            if password:
+                auth(c, password)
+            elif local:
+                assert c.command("ROLE") == (b"-", b"NOAUTH Authentication required.")
+                auth(c, PASSWORD)
+            assert c.command("HELLO", protocol)[0] == (b"*" if protocol == 2 else b"%")
+            standalone_command_queries(c, protocol, local)
+            role = c.command("ROLE")
+            replication = c.command("INFO", "replication")
+            tag, payload = replication
+            assert tag == (b"$" if protocol == 2 else b"=")
+            assert payload.startswith(b"# Replication\r\n" if protocol == 2 else b"txt:# Replication\r\n")
+            fields = dict(line.split(b":", 1) for line in payload.splitlines()[1:] if b":" in line)
+            assert fields[b"role"] == b"master" and fields[b"connected_slaves"] == b"0"
+            assert fields[b"master_failover_state"] == b"no-failover"
+            offset = int(fields[b"master_repl_offset"])
+            assert role == (b"*", [(b"$", b"master"), (b":", offset), (b"*", [])])
+            assert fields[b"master_replid2"] == b"0" * 40
+            assert fields[b"second_repl_offset"] == b"-1"
+            for name in (b"active", b"first_byte_offset", b"histlen"):
+                assert fields[b"repl_backlog_" + name] == b"0"
+            if local:
+                assert offset == 0 and fields[b"master_replid"] == b"0" * 40
+                assert fields[b"repl_backlog_size"] == b"0"
+            else:
+                assert len(fields[b"master_replid"]) == 40
+                assert int(fields[b"master_replid"], 16) > 0
+                assert int(fields[b"repl_backlog_size"]) > 0
+            assert b"# Replication\r\n" in c.command("INFO")[1]
+
+            for args, reply in vectors:
+                assert c.command(*args) == reply, args
+            assert pipeline(c, [args for args, _ in vectors]) == [reply for _, reply in vectors]
+            commands = [("ROLE",), ("INFO", "replication"), ("WAIT", 1, 0),
+                        *(args for args, _ in vectors)]
+            replies = [role, replication, zero, *(reply for _, reply in vectors)]
+            assert pipeline(c, [("MULTI",), *commands, ("EXEC",)]) == [
+                OK, *([queued] * len(commands)), (b"*", replies),
+            ]
+            assert pipeline(c, [("MULTI",), ("CLUSTER", "INFO", "extra"), ("EXEC",)]) == [
+                OK, invalid_arity, aborted,
+            ]
+            assert pipeline(c, [("MULTI",), ("PSYNC", "?", -1), ("EXEC",)]) == [
+                OK, (b"-", b"ERR Command not allowed inside a transaction"), aborted,
+            ]
+            started = time.monotonic()
+            assert pipeline(c, [("WAIT", 1, 80), ("PING",)]) == [zero, pong]
+            assert time.monotonic() - started >= 0.075
+            client_id = c.command("CLIENT", "INFO")[1].split(b"id=", 1)[1].split()[0]
+            c.sock.sendall(frame("WAIT", 1, 0) + frame("PING"))
+            assert not select.select([c.sock], [], [], 0.12)[0]
+            with Client(address) as operator:
+                auth(operator)
+                until(lambda: operator.command("CLIENT", "UNBLOCK", client_id) == (b":", 1))
+            assert [c.reply(), c.reply()] == [zero, pong]
+
+        with Client(address) as c:
+            if password or local:
+                auth(c, password or PASSWORD)
+            c.command("HELLO", protocol)
+            if local:
+                for name in ("REPLICAOF", "SLAVEOF"):
+                    assert c.command(name, "127.0.0.1", 1) == (
+                        b"-", b"ERR Replication requires KVSLATE_REPLICATION=1",
+                    )
+                assert c.command("CLUSTERX", "VERSION") == (b"-", b"ERR CLUSTERX requires KVSLATE_CLUSTER=1")
+                assert pipeline(c, [("REPLCONF", "listening-port", 12345), ("REPLCONF", "CAPA", "kvslate-v1"),
+                                    ("PSYNC", "?", -1), ("PING",)]) == [
+                    (b"-", b"ERR REPLCONF requires KVSLATE_REPLICATION=1"),
+                    (b"-", b"ERR REPLCONF requires KVSLATE_REPLICATION=1"),
+                    (b"-", b"ERR PSYNC requires KVSLATE_REPLICATION=1"), pong,
+                ]
+                assert c.command("ROLE") == role
+            else:
+                assert c.command("CLUSTERX", "VERSION")[1].startswith(b"ERR unknown command")
+                assert c.command("WAITAOF", 1, 0, 0) == (
+                    b"-", b"ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",
+                )
+                assert c.command("WAITAOF", 0, 0, 0) == (b"*", [zero, zero])
+                assert c.command("REPLCONF", "listening-port", 12345) == OK
+
+    with tempfile.TemporaryDirectory() as data, reference() as redis:
+        with daemon(data, binary=binary, KVSLATE_PASSWORD=PASSWORD, KVSLATE_OPERATOR_PASSWORD=OPERATOR,
+                    KVSLATE_REPLICATION="0", KVSLATE_CLUSTER="0", KVSLATE_CHANGE_CAPTURE="0") as (_, address):
+            with Client(redis) as c:
+                assert c.command("ACL", "SETUSER", "operator", "on", f">{OPERATOR}", "~*", "+@all") == OK
+            for protocol in (2, 3):
+                for password in (None, OPERATOR):
+                    cases(address, protocol, password, local=True)
+                    cases(redis, protocol, password, local=False)
+            with ExitStack() as stack:
+                waiters = [stack.enter_context(Client(address)) for _ in range(33)]
+                for c in waiters:
+                    auth(c, PASSWORD)
+                for c, args in zip(waiters, [("BLPOP", "empty", 0)] * 31 + [("WAIT", 1, 0)]):
+                    c.sock.sendall(frame(*args))
+                    assert not select.select([c.sock], [], [], 0.04)[0]
+                assert waiters[-1].command("WAIT", 1, 80) == (b"-", b"TRYAGAIN Kvslate waiter limit")
+            # Full sync creates a backlog. Run this after the fresh-primary INFO checks.
+            with Client(redis) as c:
+                c.sock.sendall(frame("PSYNC", "?", -1))
+                assert c.reader.readline().startswith(b"+FULLRESYNC ")
+    print("standalone replication, cluster and command discovery match pinned Redis wire contracts")
+
+
 def check_binary(binary):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         root = Path(tmp)
@@ -212,6 +349,9 @@ def check_binary(binary):
         _, replica_addr = stack.enter_context(daemon(root / "replica", binary=binary, **settings))
         source = stack.enter_context(Client(source_addr, trust))
         replica = stack.enter_context(Client(replica_addr, trust))
+        assert source.command("COMMAND", "DOCS", "missing") == (
+            b"-", b"ERR unsupported COMMAND subcommand",
+        )
         auth(source)
         auth(replica)
         ref_addr = stack.enter_context(pinned_redis(cert))
@@ -611,6 +751,7 @@ def main():
     elif args.faults:
         fault_check(args.binary)
     else:
+        standalone_wire(args.binary)
         check_binary(args.binary)
 
 

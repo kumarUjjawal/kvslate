@@ -18,7 +18,7 @@ RESP3 keeps regular commands available.
 
 ## Limits and Redis differences
 
-- Redis 7.2 does not have `MPUBLISH`. Kvslate tracks shard subscriptions separately. Kvslate has no `SPUBLISH` command.
+- Redis 7.2 does not have `MPUBLISH`. Kvslate tracks shard subscriptions separately.
 - Kvslate rejects subscription changes inside `MULTI`. A push for a self-publication can arrive before the reply to its command or to `EXEC`.
 - The glob `*` matches an empty channel name. Channel names can use up to 256 bytes. Patterns can use up to 127 bytes.
 - Each connection can hold 32 distinct subscriptions. Its push queue holds up to 64 entries and 2 MiB.

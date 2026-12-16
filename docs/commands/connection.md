@@ -9,6 +9,7 @@
 | `TIME` | Returns Unix seconds and microseconds in the second as bulk decimals. |
 | `RESET` | Clears authentication, subscriptions, transaction state, database selection, client name, and protocol selection. Returns `RESET`. |
 | `COMMAND`, `COMMAND COUNT`, `COMMAND INFO [name ...]` | List or count supported commands. `INFO` returns null for each unknown name. |
+| `COMMAND DOCS [name ...]` | In standalone mode, returns an empty map for each known name. The reply omits unknown names. |
 | `COMMAND GETKEYS command [argument ...]` | Extracts keys in argument order. Does not run the command. |
 
 `COMMAND INFO` uses the Redis ten-field shape. Flags use arrays in both protocols.
@@ -75,7 +76,7 @@ The server rejects `SHUTDOWN` inside `MULTI`, and `SHUTDOWN` aborts `EXEC`. `BGS
 
 | Form | Behavior and Redis differences |
 | --- | --- |
-| `INFO [section ...]` | Supports `SERVER`, `CLIENTS`, `STATS`, and `PERSISTENCE`. `DEFAULT`, `ALL`, and `EVERYTHING` include these sections. Fields and counters are different from Redis. |
+| `INFO [section ...]` | Supports `SERVER`, `CLIENTS`, `STATS`, `PERSISTENCE`, and standalone `REPLICATION`. `DEFAULT`, `ALL`, and `EVERYTHING` include these sections. Fields and counters are different from Redis. |
 | `MEMORY USAGE key [SAMPLES 0]` | Measures encoded live bytes. Redis measures allocator use. Kvslate examines up to 4,096 child rows and 2 MiB. |
 | `OBJECT ENCODING key`, `OBJECT DUMP key` | Reports the Kvslate encoding or flat key metadata. Redis 7.2 does not have `OBJECT DUMP`. |
 | `STATS` | Returns JSON with counters and diagnostic data. Redis 7.2 does not have this command. |

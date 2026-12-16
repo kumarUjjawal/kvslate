@@ -1,20 +1,78 @@
 use bytes::Bytes;
 
-use super::{Command, DataCommand, MANY, Spec, connection, integer};
+use super::{Command, DataCommand, MANY, Spec, arity, connection, integer};
 use crate::cluster;
 use crate::resp::Reply;
 
 pub(super) static SPECS: &[Spec] = &[
-    spec!("cluster", -2, MANY, 0, 0, false, control_in_session),
+    spec!("cluster", -2, MANY, 0, 0, false, control_disabled),
     spec!("clusterx", -2, MANY, 0, 0, false, control_in_session),
-    spec!("asking", 1, 0, 0, 0, false, control_in_session),
-    spec!("readonly", 1, 0, 0, 0, false, control_in_session),
-    spec!("readwrite", 1, 0, 0, 0, false, control_in_session),
+    spec!("asking", 1, 0, 0, 0, false, control_disabled),
+    spec!("readonly", 1, 0, 0, 0, false, control_disabled),
+    spec!("readwrite", 1, 0, 0, 0, false, control_disabled),
     spec!("spublish", 3, 2, 1, 1, false, publish),
 ];
 
 fn control_in_session(_: Vec<Bytes>) -> Result<Command, Reply> {
     unreachable!("cluster control is parsed by the session")
+}
+
+fn control_disabled(_: Vec<Bytes>) -> Result<Command, Reply> {
+    Ok(Command::Connection(
+        connection::ConnectionCommand::Compatibility(Reply::error(
+            "ERR This instance has cluster support disabled",
+        )),
+    ))
+}
+
+// Redis checks subcommand names and arity before it checks cluster mode.
+pub(super) fn validate_disabled_subcommand(args: &[Bytes]) -> Result<(), Reply> {
+    const FORMS: &[(&str, i32)] = &[
+        ("addslots", -3),
+        ("addslotsrange", -4),
+        ("bumpepoch", 2),
+        ("count-failure-reports", 3),
+        ("countkeysinslot", 3),
+        ("delslots", -3),
+        ("delslotsrange", -4),
+        ("failover", -2),
+        ("flushslots", 2),
+        ("forget", 3),
+        ("getkeysinslot", 4),
+        ("help", 2),
+        ("info", 2),
+        ("keyslot", 3),
+        ("links", 2),
+        ("meet", -4),
+        ("myid", 2),
+        ("myshardid", 2),
+        ("nodes", 2),
+        ("replicas", 3),
+        ("replicate", 3),
+        ("reset", -2),
+        ("saveconfig", 2),
+        ("set-config-epoch", 3),
+        ("setslot", -4),
+        ("shards", 2),
+        ("slaves", 3),
+        ("slots", 2),
+    ];
+    let Some(&(name, count)) = FORMS
+        .iter()
+        .find(|(name, _)| args[0].eq_ignore_ascii_case(name.as_bytes()))
+    else {
+        let name =
+            String::from_utf8_lossy(&args[0][..args[0].len().min(128)]).replace(['\r', '\n'], " ");
+        return Err(Reply::error(format!(
+            "ERR unknown subcommand '{name}'. Try CLUSTER HELP."
+        )));
+    };
+    let total = args.len() + 1;
+    let min = count.unsigned_abs() as usize;
+    if total < min || count > 0 && total != min {
+        return Err(arity(&format!("cluster|{name}")));
+    }
+    Ok(())
 }
 
 pub(super) fn lookup(name: &[u8]) -> Option<&'static Spec> {

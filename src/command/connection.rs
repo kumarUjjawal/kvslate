@@ -8,6 +8,8 @@ pub(crate) enum ConnectionCommand {
     Quit,
     Time,
     Admin(crate::admin::Command),
+    Compatibility(Reply),
+    DisabledPsync,
     Reset,
     Info(Vec<Bytes>),
     Diagnostic(DiagnosticCommand),
@@ -72,7 +74,9 @@ pub(super) static SPECS: &[Spec] = &[
     spec!("auth", -2, 2, 0, 0, false, |a| connection(Auth(a))),
     spec!("hello", -1, MANY, 0, 0, false, |a| connection(Hello(a))),
     spec!("client", -2, MANY, 0, 0, false, parse_client),
-    spec!("command", -1, MANY, 0, 0, false, parse_command),
+    spec!("command", -1, MANY, 0, 0, false, |a| parse_command(
+        a, false
+    )),
     spec!("multi", 1, 0, 0, 0, false, |_| connection(Multi)),
     spec!("exec", 1, 0, 0, 0, false, |_| connection(Exec)),
     spec!("discard", 1, 0, 0, 0, false, |_| connection(Discard)),
@@ -384,6 +388,7 @@ fn parse_object(args: Vec<Bytes>) -> Result<Command, Reply> {
 
 pub(crate) enum CommandQuery {
     Describe(Vec<Bytes>),
+    Docs(Vec<Bytes>),
     Count,
     GetKeys(Vec<Bytes>),
 }
@@ -397,24 +402,56 @@ pub(crate) enum RegistryMode {
 
 impl RegistryMode {
     fn extra(self) -> impl Iterator<Item = &'static Spec> {
-        let cluster = if matches!(self, Self::Cluster { .. }) {
-            super::cluster::SPECS
-        } else {
-            &[]
+        let cluster = match self {
+            Self::Standalone | Self::Cluster { .. } => super::cluster::SPECS,
+            Self::Replication => &[],
         };
-        let replication = if matches!(
-            self,
-            Self::Replication | Self::Cluster { replication: true }
-        ) {
-            super::replication::SPECS
-        } else {
-            &[]
+        let replication = match self {
+            Self::Standalone => super::replication::STANDALONE_SPECS,
+            Self::Replication | Self::Cluster { replication: true } => super::replication::SPECS,
+            Self::Cluster { replication: false } => &[],
         };
-        cluster.iter().chain(replication)
+        cluster
+            .iter()
+            .filter(move |spec| !matches!(self, Self::Standalone) || spec.name != "clusterx")
+            .chain(replication)
     }
 
     fn contains(self, spec: &Spec) -> bool {
         !matches!(self, Self::Cluster { .. }) || !spec.name.starts_with("ft.")
+    }
+
+    pub(super) fn lookup(self, name: &[u8]) -> Option<&'static Spec> {
+        lookup(name).filter(|spec| self.contains(spec)).or_else(|| {
+            self.extra()
+                .find(|spec| name.eq_ignore_ascii_case(spec.name.as_bytes()))
+        })
+    }
+
+    pub(crate) fn metadata(self, name: &[u8]) -> (&'static str, bool) {
+        self.lookup(name)
+            .map_or(("unknown", false), |spec| (spec.name, spec.writes))
+    }
+
+    pub(super) fn disabled_extension(self, name: &[u8]) -> Option<Reply> {
+        if !matches!(self, Self::Standalone) {
+            return None;
+        }
+        if eq(name, b"clusterx") {
+            Some(Reply::error("ERR CLUSTERX requires KVSLATE_CLUSTER=1"))
+        } else if eq(name, b"kvslate.changes") {
+            Some(Reply::error(
+                "ERR KVSLATE.CHANGES requires KVSLATE_CHANGE_CAPTURE=1",
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn specs(self) -> impl Iterator<Item = &'static Spec> {
+        specs()
+            .filter(move |spec| self.contains(spec))
+            .chain(self.extra())
     }
 }
 
@@ -422,46 +459,35 @@ impl CommandQuery {
     pub(crate) fn reply(self, mode: RegistryMode) -> Reply {
         match self {
             Self::Describe(names) => describe(&names, mode),
-            Self::Count => Reply::Integer(
-                specs()
-                    .filter(|spec| mode.contains(spec))
-                    .chain(mode.extra())
-                    .count() as i64,
-            ),
-            Self::GetKeys(args) if matches!(mode, RegistryMode::Cluster { .. }) => {
-                if args[0].eq_ignore_ascii_case(b"ssubscribe") {
-                    return Reply::Array(args[1..].iter().cloned().map(Reply::bulk).collect());
-                }
-                let Some(spec) =
-                    lookup(&args[0])
-                        .filter(|spec| mode.contains(spec))
-                        .or_else(|| {
-                            mode.extra()
-                                .find(|spec| args[0].eq_ignore_ascii_case(spec.name.as_bytes()))
-                        })
-                else {
-                    return Reply::error("ERR Invalid command specified");
-                };
-                get_keys_for(spec, &args)
+            Self::Docs(names) => docs(&names, mode),
+            Self::Count => Reply::Integer(mode.specs().count() as i64),
+            Self::GetKeys(args)
+                if matches!(mode, RegistryMode::Cluster { .. }) && eq(&args[0], b"ssubscribe") =>
+            {
+                Reply::Array(args[1..].iter().cloned().map(Reply::bulk).collect())
             }
             Self::GetKeys(args)
-                if matches!(mode, RegistryMode::Replication)
-                    && super::replication::lookup(&args[0]).is_some() =>
+                if matches!(mode, RegistryMode::Standalone) && eq(&args[0], b"spublish") =>
             {
                 Reply::error("ERR The command has no key arguments")
             }
-            Self::GetKeys(args) => get_keys(&args),
+            Self::GetKeys(args) => mode.lookup(&args[0]).map_or_else(
+                || Reply::error("ERR Invalid command specified"),
+                |spec| get_keys_for(spec, &args),
+            ),
         }
     }
 }
 
-fn parse_command(mut args: Vec<Bytes>) -> Result<Command, Reply> {
+pub(super) fn parse_command(mut args: Vec<Bytes>, standalone: bool) -> Result<Command, Reply> {
     if args.is_empty() {
         return connection(Registry(CommandQuery::Describe(args)));
     }
     let subcommand = args.remove(0);
     let query = if subcommand.eq_ignore_ascii_case(b"INFO") {
         CommandQuery::Describe(args)
+    } else if standalone && subcommand.eq_ignore_ascii_case(b"DOCS") {
+        CommandQuery::Docs(args)
     } else if subcommand.eq_ignore_ascii_case(b"COUNT") {
         if !args.is_empty() {
             return Err(arity("command|count"));
@@ -476,6 +502,20 @@ fn parse_command(mut args: Vec<Bytes>) -> Result<Command, Reply> {
         return Err(Reply::error("ERR unsupported COMMAND subcommand"));
     };
     connection(Registry(query))
+}
+
+fn docs(names: &[Bytes], mode: RegistryMode) -> Reply {
+    // Report the available names. The command registry has no inline documentation.
+    let entry = |spec: &Spec| (Reply::bulk(spec.name), Reply::Map(vec![]));
+    Reply::Map(if names.is_empty() {
+        mode.specs().map(entry).collect()
+    } else {
+        names
+            .iter()
+            .filter_map(|name| mode.lookup(name))
+            .map(entry)
+            .collect()
+    })
 }
 
 pub(super) fn get_keys(args: &[Bytes]) -> Reply {
@@ -556,10 +596,7 @@ fn describe(names: &[Bytes], mode: RegistryMode) -> Reply {
         ])
     }
     Reply::Array(if names.is_empty() {
-        let mut entries: Vec<_> = specs()
-            .filter(|spec| mode.contains(spec))
-            .chain(mode.extra())
-            .collect();
+        let mut entries: Vec<_> = mode.specs().collect();
         entries.sort_by_key(|spec| {
             LEGACY_ORDER
                 .iter()
@@ -570,15 +607,7 @@ fn describe(names: &[Bytes], mode: RegistryMode) -> Reply {
     } else {
         names
             .iter()
-            .map(|name| {
-                lookup(name)
-                    .filter(|spec| mode.contains(spec))
-                    .or_else(|| {
-                        mode.extra()
-                            .find(|spec| name.eq_ignore_ascii_case(spec.name.as_bytes()))
-                    })
-                    .map_or(Reply::Bulk(None), info)
-            })
+            .map(|name| mode.lookup(name).map_or(Reply::Bulk(None), info))
             .collect()
     })
 }

@@ -19,6 +19,7 @@ pub(crate) struct Blocking {
 
 #[derive(Debug)]
 pub(crate) enum Operation {
+    ReplicaAcknowledgements,
     GroupRead(super::streams::groups::GroupRead),
     StreamRead {
         after: Vec<Option<Id>>,
@@ -60,7 +61,10 @@ impl Blocking {
     }
 
     pub(crate) fn timeout_reply(&self) -> Reply {
-        Reply::NullArray
+        match self.operation {
+            Operation::ReplicaAcknowledgements => Reply::Integer(0),
+            _ => Reply::NullArray,
+        }
     }
 
     pub(crate) async fn evaluate(
@@ -71,6 +75,14 @@ impl Blocking {
         parking: bool,
     ) -> Result<Effects, StorageError> {
         let reply = match &mut self.operation {
+            Operation::ReplicaAcknowledgements => {
+                return Ok(if parking {
+                    Reply::NullArray
+                } else {
+                    Reply::Integer(0)
+                }
+                .into());
+            }
             Operation::GroupRead(read) => {
                 crate::streams::read_group(txn, &self.keys, read, now, work).await?
             }

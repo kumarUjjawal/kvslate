@@ -249,6 +249,46 @@ def time_and_reset():
     print("connection: TIME and RESET checked against both pins, including EXEC, authentication and SIGKILL")
 
 
+def standalone_command_queries(client, protocol, local):
+    names = {
+        "role": 1, "wait": 3, "replicaof": 3, "slaveof": 3, "replconf": -1, "psync": -3,
+        "cluster": -2, "readonly": 1, "readwrite": 1, "asking": 1, "spublish": 3,
+    }
+    tag, table = client.command("COMMAND")
+    assert tag == b"*" and client.command("COMMAND", "COUNT") == (b":", len(table))
+    by_name = {row[1][0][1].decode(): row for row in table}
+    assert len(by_name) == len(table)
+    for name, arity in names.items():
+        row = by_name[name]
+        assert row[0] == b"*" and len(row[1]) == 10
+        assert row[1][1] == (b":", arity), row
+
+    missing = (b"$" if protocol == 2 else b"_", None)
+    unrelated = "invalid-standalone-command"
+    assert client.command("COMMAND", "INFO", unrelated) == (b"*", [missing])
+    assert client.command("COMMAND", "INFO", "ROLE") == (b"*", [by_name["role"]])
+    assert client.command("COMMAND", "INFO", "ROLE", unrelated, "wAiT", "clusterx") == (
+        b"*", [by_name["role"], missing, by_name["wait"], missing],
+    )
+    assert ("waitaof" in by_name) == (not local)
+    assert client.command("COMMAND", "GETKEYS", unrelated) == (
+        b"-", b"ERR Invalid command specified",
+    )
+    assert client.command("COMMAND", "GETKEYS", "ROLE") == (
+        b"-", b"ERR The command has no key arguments",
+    )
+    assert client.command("COMMAND", "GETKEYS", "SPUBLISH", "ch", "msg") == (
+        b"-", b"ERR The command has no key arguments",
+    )
+    map_tag = b"*" if protocol == 2 else b"%"
+    assert client.command("COMMAND", "DOCS", unrelated, "clusterx") == (map_tag, [])
+    tag, rows = client.command("COMMAND", "DOCS", unrelated, "rOlE", "clusterx")
+    assert tag == map_tag
+    if protocol == 3:
+        rows, = rows
+    assert rows[0] == (b"$", b"role") and len(rows) == 2 and rows[1][0] == map_tag
+
+
 def command_queries():
     def cases(address, server):
         rocks = server == "kvrocks"

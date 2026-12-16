@@ -303,7 +303,10 @@ def upgrade(binary, baseline):
         with daemon(data, binary=baseline or binary, **off) as (_, addr), Client(addr) as c:
             authenticate(c)
             assert c.command("SET", "legacy", "unchanged", "PXAT", 2100000000000) == OK
-            assert c.command(DIAG, "HEAD") == (b"-", b"ERR unknown command")
+            assert c.command(DIAG, "HEAD") == (
+                b"-", b"ERR unknown command" if baseline else
+                b"ERR KVSLATE.CHANGES requires KVSLATE_CHANGE_CAPTURE=1",
+            )
         checkpoint = admin(data, off, "checkpoint", binary=binary)
         with daemon(data, binary=binary, **SETTINGS) as (proc, addr), Client(addr) as c:
             operator(c)

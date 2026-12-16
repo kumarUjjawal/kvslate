@@ -352,22 +352,26 @@ def protocol_mix(address, server):
 
 
 def shard_publication(address, server):
-    # SPUBLISH lies outside the nine-name inventory. Redis supplies a separate delivery path.
-    with Client(address) as sub, Client(address) as pub:
-        expect(sub, ("SSUBSCRIBE", b"shard"), push(2, "ssubscribe", bulk(b"shard"), integer(1)))
-        expect(pub, ("PUBLISH", b"shard", VALUE), integer(0))
-        result = pub.command("SPUBLISH", b"shard", VALUE)
-        if server == "redis":
-            assert result == integer(1), result
-            frames(sub, push(2, "smessage", bulk(b"shard"), bulk(VALUE)))
-        else:
-            assert result[0] == b"-" and result[1].startswith(b"ERR unknown command"), result
-        if server == "kvrocks":
-            expect(sub, ("SUNSUBSCRIBE", "shard"), push(2, "sunsubscribe", bulk(b"shard"), integer(0)))
-        expect(sub, ("QUIT",), OK)
-        assert sub.reader.read(1) == b""
-        if server != "kvrocks":
-            await_reply(pub, ("PUBSUB", "SHARDCHANNELS", "shard"), array())
+    for version in (2, 3):
+        with Client(address) as sub, Client(address) as pub:
+            hello(sub, version)
+            hello(pub, version)
+            expect(sub, ("SSUBSCRIBE", b"shard"), push(version, "ssubscribe", bulk(b"shard"), integer(1)))
+            expect(pub, ("PUBLISH", b"shard", VALUE), integer(0))
+            result = pub.command("SPUBLISH", b"shard", VALUE)
+            if server == "kvrocks":
+                assert result[0] == b"-" and result[1].startswith(b"ERR unknown command"), result
+                expect(sub, ("SUNSUBSCRIBE", "shard"), push(version, "sunsubscribe", bulk(b"shard"), integer(0)))
+            else:
+                assert result == integer(1), result
+                frames(sub, push(version, "smessage", bulk(b"shard"), bulk(VALUE)))
+                pub.sock.sendall(frame("MULTI") + frame("SPUBLISH", "shard", VALUE) + frame("EXEC"))
+                frames(pub, OK, (b"+", b"QUEUED"), array(integer(1)))
+                frames(sub, push(version, "smessage", bulk(b"shard"), bulk(VALUE)))
+            expect(sub, ("QUIT",), OK)
+            assert sub.reader.read(1) == b""
+            if server != "kvrocks":
+                await_reply(pub, ("PUBSUB", "SHARDCHANNELS", "shard"), array())
 
 
 def command_metadata(address, server):

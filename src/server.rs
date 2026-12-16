@@ -483,7 +483,8 @@ async fn connection(
         }
         let started = std::time::Instant::now();
         let can_park = session.may_block(&args[0])
-            || engine.replication.is_some() && crate::command::replication::is_wait(&args[0]);
+            || (engine.cluster.is_none() || engine.replication.is_some())
+                && crate::command::replication::is_wait(&args[0]);
         let protocol = session.protocol;
         let mut buffered_bytes = 0;
         let mut push_bytes = 0;

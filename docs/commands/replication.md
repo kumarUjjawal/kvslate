@@ -27,6 +27,15 @@ Replication copies namespaces and function libraries as data. Each node handles 
 
 ## Commands and replies
 
+If replication and cluster mode are off, `ROLE` returns `[master, 0, []]`.
+`INFO replication` reports zero connected replicas, an offset of zero, and a replication backlog size of zero.
+`REPLICAOF NO ONE` and `SLAVEOF NO ONE` return `OK` for the default and operator users.
+`REPLICAOF host port`, `SLAVEOF host port`, `REPLCONF`, and `PSYNC` return an error that names `KVSLATE_REPLICATION`.
+
+If the requested count is zero, standalone `WAIT` returns zero immediately.
+If the count and timeout are positive, it returns zero after the timeout.
+If the count is positive and the timeout is zero, it waits until the connection closes or an operator unblocks it.
+
 | Form | Reply and behavior |
 | --- | --- |
 | `REPLICAOF host port`, `SLAVEOF host port` | Simple `OK` after the primary is verified and the replica configuration is durable. |
@@ -61,7 +70,7 @@ The primary never waits for a replica to catch up. A normal write reply still wa
 
 - `ROLE` has the same RESP2 and RESP3 types. A fresh primary reports offset 0 in Kvslate and 1 in the pinned Redis fixture. Offsets count transactions in Kvslate and stream bytes in Redis.
 - The tested primary `WAIT` returns integers in both protocols. Kvslate counts durable application. Redis counts acknowledgment of the replication stream. On a replica, Kvslate and Redis reject `WAIT`. Kvslate omits the Redis explanation of writable replicas. A queued `WAIT` returns zero in Kvslate.
-- `INFO replication` uses the same RESP2 and RESP3 text types for the shared fields. The shared fields are role, link, read-only, peer count, ID and offset. Kvslate counts only the replicas that acknowledged an installed checkpoint. Kvslate omits these Redis fields: second replication ID, byte backlog, election, priority and announcement. Kvslate adds node IDs, fence counters, sync counters, and a link error.
+- `INFO replication` uses the same RESP2 and RESP3 text types for the shared fields. The shared fields are role, link, read-only, peer count, ID and offset. Kvslate counts only the replicas that acknowledged an installed checkpoint. In replication mode, Kvslate omits the second replication ID, byte backlog, election, priority and announcement fields. Kvslate adds node IDs, fence counters, sync counters, and a link error.
 - The tested read-only `SET` error is the same as the Redis error. Kvslate has no writable-replica mode. Promotion requires a proven fence and starts a new stream.
 - Redis `REPLCONF` announcements of the listening port and of capabilities return `OK`. Kvslate uses its own authenticated stream handshake and acknowledgment frames.
 

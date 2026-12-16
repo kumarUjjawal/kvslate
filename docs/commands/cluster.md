@@ -24,6 +24,9 @@ To add a replica, add a line with `slave`, the primary ID, and no slot ranges.
 
 ## Operator and discovery commands
 
+If cluster mode and replication are off, `CLUSTER`, `ASKING`, `READONLY`, and `READWRITE` return `ERR This instance has cluster support disabled`.
+`CLUSTERX` returns an error that names `KVSLATE_CLUSTER`.
+
 | Form | Behavior |
 | --- | --- |
 | `CLUSTERX VERSION` | Bulk decimal with the topology version. Returns `-1` before installation. |
@@ -54,6 +57,8 @@ A client must send a keyed command to the primary that owns the slot. A differen
 All keys in a multi-key command or transaction must be in the same slot. The server rejects cross-slot commands before evaluation. Scripts and functions must declare their keys. An undeclared access discards all writes in the invocation. It also discards all writes in the transaction that contains the invocation.
 
 Cluster mode uses DB 0. `SCAN`, `KEYS`, `DBSIZE`, and function catalogs apply to the local shard. `SSUBSCRIBE` and `SPUBLISH` route by the slot of the channel. They work on the primary that owns this slot. `SUNSUBSCRIBE` removes local subscriptions.
+
+If cluster mode and replication are off, `SPUBLISH` sends a message to local shard subscribers.
 
 `ASKING` returns `OK` on static slots. Cluster mode does not support these items:
 

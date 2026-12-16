@@ -261,7 +261,8 @@ pub(crate) fn nested(args: Vec<Bytes>, keys: &[Bytes], read_only: bool) -> Resul
         return Err(unavailable());
     }
     let access = (spec.step != 0 || spec.key_query.is_some()).then(|| connection::get_keys(&args));
-    let command = parse_request(args).map_err(|(reply, _)| reply)?;
+    let command =
+        parse_request(args, connection::RegistryMode::Standalone).map_err(|(reply, _)| reply)?;
     let command = match command {
         Command::Connection(ConnectionCommand::Time) => return Ok(Nested::Time),
         Command::Connection(ConnectionCommand::Ping(msg)) => {

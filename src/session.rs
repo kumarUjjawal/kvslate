@@ -512,7 +512,6 @@ impl Session {
         if matches!(self.reply_mode, ReplyMode::Skip) {
             self.reply_mode = ReplyMode::On;
         }
-        let (name, writes) = connection::metadata(&args[0]);
         use connection::RegistryMode;
         let registry_mode = if engine.cluster.is_some() {
             RegistryMode::Cluster {
@@ -522,6 +521,12 @@ impl Session {
             RegistryMode::Replication
         } else {
             RegistryMode::Standalone
+        };
+        let standalone = matches!(registry_mode, RegistryMode::Standalone);
+        let (name, writes) = if standalone {
+            registry_mode.metadata(&args[0])
+        } else {
+            connection::metadata(&args[0])
         };
         self.properties.command = match registry_mode {
             RegistryMode::Cluster { replication } => command::cluster::metadata(&args[0])
@@ -606,7 +611,7 @@ impl Session {
         {
             parsed.map_err(|reply| (reply, false))
         } else {
-            command::parse_request(args)
+            command::parse_request(args, registry_mode)
         };
         let cmd = match parsed {
             Ok(cmd) => cmd,
@@ -803,6 +808,14 @@ impl Session {
                 return Some((Reply::Simple("OK"), true));
             }
             Connection(Reset) => self.reset(),
+            Connection(DisabledPsync) => {
+                if let Some(transaction) = &mut self.transaction {
+                    transaction.dirty = true;
+                    Reply::error("ERR Command not allowed inside a transaction")
+                } else {
+                    command::replication::disabled("PSYNC")
+                }
+            }
             cmd => match &mut self.transaction {
                 Some(transaction) => {
                     let queued = match cmd {
@@ -818,6 +831,18 @@ impl Session {
                             ));
                         }
                         Connection(Time) => Queued::Time,
+                        Connection(Compatibility(reply)) => Queued::Immediate(reply),
+                        Connection(Info(sections))
+                            if standalone
+                                && !sections.is_empty()
+                                && sections
+                                    .iter()
+                                    .all(|s| s.eq_ignore_ascii_case(b"replication")) =>
+                        {
+                            Queued::Immediate(Reply::Text(
+                                command::replication::STANDALONE_INFO.into(),
+                            ))
+                        }
                         Connection(Admin(crate::admin::Command::BgSave)) => Queued::BgSave,
                         Connection(Admin(crate::admin::Command::LastSave)) => Queued::LastSave,
                         Connection(Registry(query)) => Queued::Command(query, registry_mode),
@@ -868,15 +893,19 @@ impl Session {
                     ]),
                     Connection(Ping(message)) => ping(message),
                     Connection(Time) => connection::time(),
+                    Connection(Compatibility(reply)) => reply,
                     Connection(Admin(command)) => engine.execute(Job::Admin(command), size).await?,
                     Connection(Info(sections)) => {
-                        let replication = if let Some(replication) = &engine.replication
-                            && crate::telemetry::info_includes(&sections, b"replication")
-                        {
-                            Some(replication.info().await)
-                        } else {
-                            None
-                        };
+                        let enabled_info;
+                        let replication =
+                            if !crate::telemetry::info_includes(&sections, b"replication") {
+                                None
+                            } else if let Some(replication) = &engine.replication {
+                                enabled_info = replication.info().await;
+                                Some(enabled_info.as_str())
+                            } else {
+                                standalone.then_some(command::replication::STANDALONE_INFO)
+                            };
                         self.traffic().info(
                             &sections,
                             ClientCounts {
@@ -884,7 +913,7 @@ impl Session {
                                 monitors: self.diagnostics().monitor_count(),
                                 pubsub_slow_disconnects: self.pubsub.slow_disconnects.load(Relaxed),
                             },
-                            replication.as_deref(),
+                            replication,
                             engine.cluster.is_some(),
                             engine.admin.persistence(),
                         )
@@ -965,7 +994,9 @@ impl Session {
                         Reply::Simple("OK")
                     }
                     Replication(_)
-                    | Connection(Multi | Exec | Discard | Watch(_) | Quit | Reset) => {
+                    | Connection(
+                        Multi | Exec | Discard | Watch(_) | Quit | Reset | DisabledPsync,
+                    ) => {
                         unreachable!()
                     }
                 },

@@ -117,15 +117,20 @@ fn lookup(name: &[u8]) -> Option<&'static Spec> {
 
 #[cfg(test)]
 pub(crate) fn parse(args: Vec<Bytes>) -> Result<Command, Reply> {
-    parse_request(args).map_err(|(reply, _)| reply)
+    parse_request(args, connection::RegistryMode::Standalone).map_err(|(reply, _)| reply)
 }
 
 /// Redis queues commands with valid names and arity before evaluating their arguments.
-pub(crate) fn parse_request(mut args: Vec<Bytes>) -> Result<Command, (Reply, bool)> {
+pub(crate) fn parse_request(
+    mut args: Vec<Bytes>,
+    mode: connection::RegistryMode,
+) -> Result<Command, (Reply, bool)> {
     let name = args.remove(0);
-    let spec = lookup(&name).ok_or_else(|| {
-        let reply =
-            connection::review_error(&name).unwrap_or_else(|| Reply::error("ERR unknown command"));
+    let spec = mode.lookup(&name).ok_or_else(|| {
+        let reply = mode
+            .disabled_extension(&name)
+            .or_else(|| connection::review_error(&name))
+            .unwrap_or_else(|| Reply::error("ERR unknown command"));
         (reply, false)
     })?;
     let min = spec.arity.unsigned_abs() as usize - 1;
@@ -136,6 +141,14 @@ pub(crate) fn parse_request(mut args: Vec<Bytes>) -> Result<Command, (Reply, boo
             arity(spec.name)
         };
         return Err((reply, false));
+    }
+    if matches!(mode, connection::RegistryMode::Standalone) {
+        if spec.name == "command" {
+            return connection::parse_command(args, true).map_err(|reply| (reply, true));
+        }
+        if spec.name == "cluster" {
+            cluster::validate_disabled_subcommand(&args).map_err(|reply| (reply, false))?;
+        }
     }
     (spec.parse)(args).map_err(|reply| (reply, true))
 }
