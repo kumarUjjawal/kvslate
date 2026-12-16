@@ -561,7 +561,8 @@ async fn cold_snapshot_evaluates_expiry_at_dequeue() {
             .unwrap()
             .as_millis() as i64
     };
-    let deadline = now_ms() + 1_000;
+    // Leave time for the SST flush and reopen before the first GET dequeues.
+    let deadline = now_ms() + 5_000;
     let (db, fault) = cold_store(Some(deadline)).await;
     let (address, stop, server, _) = start_server(db, 1).await;
     let mut cold = TcpStream::connect(address).await.unwrap();

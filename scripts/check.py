@@ -42,9 +42,10 @@ def main():
     parser.add_argument("--s3", action="store_true", help="run the format check in a fresh child of an S3 scratch prefix")
     args = parser.parse_args()
     if args.milestone == "formats":
-        if args.baseline_binary is None:
-            parser.error("formats requires --baseline-binary")
-        formats(args.baseline_binary.resolve(), (args.binary or DEFAULT_BINARY).resolve(), args.s3)
+        if args.s3 and args.baseline_binary is None:
+            parser.error("formats --s3 requires --baseline-binary")
+        baseline = args.baseline_binary.resolve() if args.baseline_binary else None
+        formats(baseline, (args.binary or DEFAULT_BINARY).resolve(), args.s3)
     else:
         if args.s3 or args.binary:
             parser.error("--s3 and --binary require the formats check")

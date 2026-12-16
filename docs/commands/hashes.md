@@ -34,6 +34,7 @@ Increments keep live field deadlines. Key and field deadlines are independent.
 - Hash enumeration and sampling accept up to 4,096 fields. The 2 MiB reply limit applies.
 - A hash can have up to 4,096 timed fields and 512 distinct deadlines. The deadline maximum is 2⁴⁶ − 1 milliseconds.
 - Redis 7.2 accepts one pair for `HSETNX`. Kvslate accepts more than one pair. Redis 7.2 lacks `HRANGEBYLEX` and `HSETEXPIRE`.
-- `HINCRBY` accepts leading zeros and negative zero. `HINCRBYFLOAT` returns up to 17 significant digits and can differ from Redis.
+- `HINCRBY` accepts leading zeros and negative zero. `HINCRBYFLOAT` returns up to 17 significant digits.
+- If you add `1e20` to `1`, Kvslate returns and stores `1e+20`. Redis 7.2.17 returns `100000000000000000000` on Linux amd64 and `100000000000000000001` on Linux arm64.
 - `HRANDFIELD WITHVALUES` returns flat pairs in both protocols. Redis uses nested pairs in RESP3.
 - Relocation preserves live field deadlines. `DUMP` and the importer reject hashes with live field deadlines. `RESTORE` rejects field expiry payloads.

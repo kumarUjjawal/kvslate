@@ -274,20 +274,24 @@ def arithmetic(client, observer, server, protocol):
         assert result == ((b"-", b"ERR value is not an integer or out of range") if server == "redis" else (b":", number))
     padded = client.command("HINCRBY", key, "padded", 2)
     assert padded == ((b"-", b"ERR hash value is not an integer") if server == "redis" else (b":", 3))
-    for old, delta, redis, kvrocks in (
-        ("-0", "-0", b"0", b"-0"),
-        ("1", "1e20", b"100000000000000000001", b"1e+20"),
-        ("1e-5", "0", b"0.00001", b"1.0000000000000001e-05"),
-        ("1e-18", "0", b"0", b"1.0000000000000001e-18"),
+    for old, delta, redis_values, binary64 in (
+        ("-0", "-0", (b"0",), b"-0"),
+        # Redis uses 64-bit significands on amd64 and 113-bit ones on arm64.
+        ("1", "1e20", (b"100000000000000000000", b"100000000000000000001"), b"1e+20"),
+        ("1e-5", "0", (b"0.00001",), b"1.0000000000000001e-05"),
+        ("1e-18", "0", (b"0",), b"1.0000000000000001e-18"),
     ):
         assert client.command("HSET", key, "float-edge", old)[0] == b":"
-        result = (b"$", redis if server == "redis" else kvrocks)
-        assert pipeline(client, [("HINCRBYFLOAT", key, "float-edge", delta), ("HGET", key, "float-edge")]) == [result, result]
+        result, stored = pipeline(client, [("HINCRBYFLOAT", key, "float-edge", delta), ("HGET", key, "float-edge")])
+        expected = redis_values if server == "redis" else (binary64,)
+        assert result[0] == b"$" and result[1] in expected and stored == result, (server, old, delta, result, stored)
 
     assert client.command("HSET", key, "float-edge", "1e308") == (b":", 0)
     result = client.command("HINCRBYFLOAT", key, "float-edge", "1e308")
     if server == "redis":
-        assert result[0] == b"$" and len(result[1]) == 309 and result[1].startswith(b"2000")
+        assert result[0] == b"$" and result[1].isdigit()
+        # Both Redis long-double formats can represent the result with a small rounding error.
+        assert abs(int(result[1]) - 2 * 10**308) < 10**292, result
         assert client.command("HGET", key, "float-edge") == result
     else:
         prefix = KVROCKS_ERROR if server == "kvrocks" else b"ERR "

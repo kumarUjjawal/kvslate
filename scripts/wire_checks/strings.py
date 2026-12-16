@@ -324,6 +324,11 @@ def atomic_string_cases(address, server, protocol):
         expect(client, ("SET", number, "0.1"), OK)
         expect(client, ("INCRBYFLOAT", number, "0.2"), (b"$", b"0.3" if redis else b"0.30000000000000004"))
         expect(client, ("GET", number), (b"$", b"0.3" if redis else b"0.30000000000000004"))
+        expect(client, ("SET", number, "1"), OK)
+        result = client.command("INCRBYFLOAT", number, "1e20")
+        expected = (b"100000000000000000000", b"100000000000000000001") if redis else (b"1e+20",)
+        assert result[0] == b"$" and result[1] in expected, (server, result)
+        expect(client, ("GET", number), result)
         if not redis:
             expect(client, ("INCRBYFLOAT", missing, "1e308"), (b"$", b"1e+308"))
             expect(client, ("INCRBYFLOAT", missing, "1e308"),

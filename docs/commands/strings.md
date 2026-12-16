@@ -39,5 +39,5 @@ Redis 7.2 does not have these forms.
 - `BITFIELD` accepts signed widths up to 64 bits and unsigned widths up to 63 bits.
 - `LCS` limits the comparison table to 262,144 cells.
 - HyperLogLog merges accept up to 128 inputs, including the destination for `PFMERGE`.
-- `INCRBYFLOAT` uses up to 17 significant digits. It can return different decimal text from Redis.
+- `INCRBYFLOAT` uses up to 17 significant digits. It has the same [Redis precision difference as `HINCRBYFLOAT`](hashes.md#limits-and-redis-differences).
 - Kvslate reads dense and sparse Redis HyperLogLog values. It writes dense values and leaves stored bytes unchanged on `PFCOUNT`.
