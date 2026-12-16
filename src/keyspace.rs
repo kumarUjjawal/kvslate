@@ -36,6 +36,7 @@ const DEFAULT_NAMESPACE_NAME: &[u8] = b"__namespace";
 pub(crate) struct Access {
     pub(crate) namespace: u64,
     pub(crate) revision: Option<u64>,
+    pub(crate) image: u64,
 }
 
 impl Access {
@@ -64,6 +65,7 @@ pub(crate) async fn authenticate_namespace(
         .map(|record| Access {
             namespace: record.id,
             revision: Some(record.revision),
+            image: 0,
         }))
 }
 
@@ -127,6 +129,9 @@ pub(crate) async fn evaluate(
         DataCommand::String(command) => {
             crate::strings::evaluate(txn, scope, command, now, work).await
         }
+        DataCommand::Search(request) => Ok(crate::search::evaluate(txn, scope, request, now)
+            .await?
+            .into()),
         DataCommand::Json(command) => crate::json::evaluate(txn, scope, command, now, work).await,
         DataCommand::Key(command) => evaluate_key(txn, scope, command, now, work).await,
         DataCommand::Inspect(key, command) => {
@@ -1267,7 +1272,7 @@ pub(crate) mod portable {
         Reply::error("ERR Bad data format")
     }
 
-    fn checksum(data: &[u8]) -> u64 {
+    pub(crate) fn checksum(data: &[u8]) -> u64 {
         const POLYNOMIAL: u64 = 0x95ac9329ac4bc9b5;
         static TABLE: LazyLock<[u64; 256]> = LazyLock::new(|| {
             std::array::from_fn(|i| {
@@ -1293,6 +1298,14 @@ pub(crate) mod portable {
     }
 
     impl Input {
+        pub(crate) fn new(bytes: Bytes, expansion: usize) -> Self {
+            Self { bytes, expansion }
+        }
+
+        pub(crate) fn is_empty(&self) -> bool {
+            self.bytes.is_empty()
+        }
+
         fn take(&mut self, length: usize) -> Result<Bytes, Reply> {
             if length > self.bytes.len() {
                 return Err(bad_data());
@@ -1304,7 +1317,7 @@ pub(crate) mod portable {
             Ok(self.take(N)?.as_ref().try_into().unwrap())
         }
 
-        fn byte(&mut self) -> Result<u8, Reply> {
+        pub(crate) fn byte(&mut self) -> Result<u8, Reply> {
             Ok(self.array::<1>()?[0])
         }
 

@@ -348,17 +348,15 @@ def check_multi():
 def check_diagnostics():
     from .runner import DEFAULT_BINARY
 
-    def rejects(source, target, kind):
+    def migrate(mode, source, target):
         from os import environ
         from subprocess import run
 
         env = {k: v for k, v in environ.items() if not k.startswith("KVSLATE_MIGRATE_")}
-        result = run([
-            DEFAULT_BINARY.with_name("kvslate-migrate"), "copy",
+        return run([
+            DEFAULT_BINARY.with_name("kvslate-migrate"), mode,
             f"{source[0]}:{source[1]}", f"{target[0]}:{target[1]}",
         ], check=False, capture_output=True, text=True, timeout=30, env=env)
-        assert result.returncode != 0 and f'unsupported_types: {{"{kind}": 1}}' in result.stdout, result
-        assert "inventory contains records outside the migration contract" in result.stderr, result
 
     def metadata(client):
         tag, entries = client.command("COMMAND", "INFO", *(f"JSON.{name}" for name in NAMES))
@@ -413,9 +411,16 @@ def check_diagnostics():
                 assert expected.command("DUMP", KEY) == (b"-", b"ERR Invalid or Not supported object type")
             assert actual.command("JSON.SET", "large", "$", b'"' + b"x" * 750_000 + b'"') == OK
             assert actual.command("JSON.DEL", "large") == (b":", 1)
-            rejects(ref, target, "ReJSON-RL")
-            rejects(addr, target, "json")
+            assert expected.command("JSON.SET", "oversize-integer", "$", "18446744073709551616") == OK
+            rejected = migrate("copy", ref, target)
+            assert rejected.returncode != 0 and "oversize-integer" in rejected.stderr, rejected
+            assert "64-bit range" in rejected.stderr, rejected
             assert migrated.command("SCAN", 0) == (b"*", [(b"$", b"0"), (b"*", [])])
+            assert expected.command("JSON.DEL", "oversize-integer") == (b":", 1)
+            copied = migrate("copy", ref, target)
+            assert copied.returncode == 0, copied
+            verified = migrate("verify", ref, target)
+            assert verified.returncode == 0, verified
             durable = actual.command("JSON.GET", KEY)
             proc.kill()
             proc.wait()

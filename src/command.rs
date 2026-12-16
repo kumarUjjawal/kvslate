@@ -10,6 +10,7 @@ pub(crate) enum Command {
     Subscription(pubsub::Subscription),
     PubSub(pubsub::Action),
     Script(scripting::Request),
+    Replication(replication::Request),
 }
 
 #[derive(Debug)]
@@ -22,6 +23,7 @@ pub(crate) enum DataCommand {
     TDigest(Bytes, tdigest::TDigestCommand),
     TimeSeries(timeseries::TimeSeriesCommand),
     Json(json::JsonCommand),
+    Search(search::Request),
     Bloom(Bytes, bloom::Bloom),
     SortedInt(Bytes, sortedint::SortedInt),
     Stream(Bytes, streams::StreamCommand),
@@ -62,14 +64,17 @@ macro_rules! spec {
 
 pub(crate) mod blocking;
 pub(crate) mod bloom;
+pub(crate) mod cluster;
 pub(crate) mod connection;
 pub(crate) mod hashes;
 pub(crate) mod json;
 pub(crate) mod keys;
 pub(crate) mod lists;
 pub(crate) mod pubsub;
+pub(crate) mod replication;
 pub(crate) mod scans;
 pub(crate) mod scripting;
+pub(crate) mod search;
 pub(crate) mod sets;
 pub(crate) mod sortedint;
 pub(crate) mod streams;
@@ -96,6 +101,7 @@ fn specs() -> impl Iterator<Item = &'static Spec> {
         sortedint::SPECS,
         pubsub::SPECS,
         scripting::SPECS,
+        search::SPECS,
     ]
     .into_iter()
     .flatten()
@@ -124,7 +130,12 @@ pub(crate) fn parse_request(mut args: Vec<Bytes>) -> Result<Command, (Reply, boo
     })?;
     let min = spec.arity.unsigned_abs() as usize - 1;
     if !(min..=spec.max).contains(&args.len()) {
-        return Err((arity(spec.name), false));
+        let reply = if spec.name.starts_with("ft.") {
+            Reply::error("ERR wrong number of arguments")
+        } else {
+            arity(spec.name)
+        };
+        return Err((reply, false));
     }
     (spec.parse)(args).map_err(|reply| (reply, true))
 }

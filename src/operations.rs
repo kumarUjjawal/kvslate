@@ -12,7 +12,7 @@ use slatedb::object_store::{
 use slatedb::{Db, DbReader, DbReaderMode, WriteBatch};
 use uuid::Uuid;
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Configure the signed HTTPS store used by the daemon and AWS qualification tests.
 pub fn s3_store(bucket: &str, region: &str) -> Result<Arc<dyn ObjectStore>, Error> {
@@ -34,17 +34,22 @@ pub async fn checkpoint(store: Arc<dyn ObjectStore>, prefix: Path) -> Result<Uui
     let db = Db::open(prefix, store).await?;
     let result = async {
         crate::server::initialize(&db).await?;
-        Ok::<_, Error>(
-            db.create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
-                .await?
-                .id,
-        )
+        create_checkpoint(&db).await
     }
     .await;
     let closed = db.close().await;
     let id = result?;
     closed?;
     Ok(id)
+}
+
+pub(crate) async fn create_checkpoint(db: &Db) -> Result<Uuid, Error> {
+    Ok(begin_checkpoint(db).await?.wait().await?.id)
+}
+
+pub(crate) async fn begin_checkpoint(db: &Db) -> Result<slatedb::CheckpointHandle, slatedb::Error> {
+    db.begin_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+        .await
 }
 
 /// Materialize a pinned physical snapshot so the restored writer owns its own SSTs.
@@ -80,6 +85,8 @@ pub async fn restore(
             .await?
             .filter(|marker| crate::storage::known_format(marker))
             .ok_or("unknown Kvslate checkpoint format")?;
+        crate::cluster::validate_restore(&reader).await?;
+        crate::replication::validate_restore(&reader).await?;
         let target = Db::open(destination, destination_store).await?;
         let copied = copy_rows(&reader, &target, marker).await;
         let closed = target.close().await;
@@ -104,7 +111,7 @@ async fn copy_rows(reader: &DbReader, target: &Db, marker: bytes::Bytes) -> Resu
     let mut bytes = 0;
     let options = PutOptions { ttl: Ttl::NoExpiry };
     while let Some(row) = rows.next().await? {
-        if row.key.as_ref() == crate::storage::FORMAT {
+        if row.key.as_ref() == crate::storage::FORMAT || !crate::changes::is_data_row(&row.key) {
             continue;
         }
         bytes += row.key.len() + row.value.len();
@@ -120,7 +127,11 @@ async fn copy_rows(reader: &DbReader, target: &Db, marker: bytes::Bytes) -> Resu
         flush_batch(target, batch).await?;
     }
     batch = WriteBatch::new();
-    batch.put_with_options(crate::storage::FORMAT, marker, &options);
+    batch.put_with_options(
+        crate::storage::FORMAT,
+        crate::changes::data_format(marker),
+        &options,
+    );
     batch.delete(crate::storage::RESTORE_IN_PROGRESS);
     flush_batch(target, batch).await?;
     Ok(count)
@@ -246,4 +257,104 @@ async fn inspect_backlog(reader: &DbReader) -> Result<serde_json::Value, Error> 
         "retired_rows": pending_rows,
         "retired_logical_bytes": pending_bytes,
     }))
+}
+
+/// Read the continuation stored in the same checkpoint as its bootstrapped data.
+pub async fn checkpoint_position(
+    store: Arc<dyn ObjectStore>,
+    prefix: Path,
+    checkpoint: Uuid,
+) -> Result<crate::changes::Position, Error> {
+    let reader = DbReader::builder(prefix, store)
+        .with_reader_mode(DbReaderMode::Checkpoint(checkpoint))
+        .build()
+        .await?;
+    let position = crate::changes::checkpoint_position(&reader).await;
+    reader.close().await?;
+    Ok(position?)
+}
+
+/// Offline diagnostic used by the wire/recovery tests. Opening the source can
+/// fence a live writer, so the caller stops the serving process first.
+pub async fn verify_changes(
+    store: Arc<dyn ObjectStore>,
+    source: Path,
+    destination: Path,
+) -> Result<u64, Error> {
+    if source.as_ref().is_empty()
+        || destination.as_ref().is_empty()
+        || source.prefix_matches(&destination)
+        || destination.prefix_matches(&source)
+    {
+        return Err("change verification needs distinct non-overlapping prefixes".into());
+    }
+    if store.list(Some(&destination)).try_next().await?.is_some() {
+        return Err("change verification destination is occupied".into());
+    }
+    let source = Db::open(source, store.clone()).await?;
+    let result = async {
+        let budget = crate::engine::WORK_BUDGET;
+        if source
+            .get(crate::storage::FORMAT)
+            .await?
+            .is_some_and(|marker| marker.contains(&crate::cluster::FORMAT_ID))
+        {
+            return Err("verifying cluster capture into a standalone prefix is unsupported".into());
+        }
+        let snapshot = crate::changes::Snapshot::open(&source, budget).await?;
+        let target = Db::open(destination, store).await?;
+        let result = replay_from_empty(&snapshot, &target).await;
+        target.close().await?;
+        result
+    }
+    .await;
+    source.close().await?;
+    result
+}
+
+async fn replay_from_empty(snapshot: &crate::changes::Snapshot, target: &Db) -> Result<u64, Error> {
+    use crate::changes::{Position, data_format};
+    use crate::storage::FORMAT;
+    crate::server::initialize(target).await?;
+    let end = snapshot.next();
+    let mut cursor = Position { next: 1, ..end };
+    let options = PutOptions { ttl: Ttl::NoExpiry };
+    while cursor != end {
+        for record in snapshot.read(cursor, crate::changes::MAX_BATCH).await? {
+            let mut effects = snapshot.effects(record).await?;
+            let mut batch = WriteBatch::new();
+            while let Some(effect) = effects.next().await? {
+                if let Some(value) = effect.value {
+                    let value = if effect.key.as_ref() == FORMAT {
+                        data_format(value)
+                    } else {
+                        value
+                    };
+                    batch.put_bytes_with_options(effect.key, value, &options);
+                } else {
+                    batch.delete(effect.key);
+                }
+            }
+            target.write(batch).await?;
+            cursor.next = record.offset() + 1;
+        }
+    }
+    target.flush().await?;
+    let mut expected = snapshot.rows().await?;
+    let mut replayed = target.scan(..).await?;
+    while let Some(row) = expected.next().await? {
+        let actual = replayed.next().await?.ok_or("missing replayed row")?;
+        let expected = if row.key.as_ref() == FORMAT {
+            data_format(row.value)
+        } else {
+            row.value
+        };
+        if row.key != actual.key || expected != actual.value {
+            return Err("replayed row differs from source".into());
+        }
+    }
+    if replayed.next().await?.is_some() {
+        return Err("unexpected replayed row".into());
+    }
+    Ok(end.next - 1)
 }

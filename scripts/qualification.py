@@ -225,9 +225,14 @@ def run(data, settings, args, transport, ca_cert):
     cold_padding_keys = 32
     with daemon(data, binary=binary, **cold_settings) as (_, addr), Client(addr, transport) as client:
         authenticate(client, cold_settings)
-        # The padding sorts between the format marker and the sampled key.
-        seed(client, bytes(1024), cold_padding_keys)
-        assert client.command("SET", "strings", value) == (b"+", b"OK")
+        # Isolate the sampled key from startup metadata and the maintenance
+        # index ranges, which may touch the first and last data blocks.
+        padding = bytes(1024)
+        entries = [("strings", value)]
+        for prefix in ("seed", "trailing"):
+            entries.extend((f"{prefix}:{index}", padding) for index in range(cold_padding_keys))
+        pairs = [part for entry in entries for part in entry]
+        assert client.command("MSET", *pairs) == (b"+", b"OK")
     cold_reads = [
         cold_read_sample(binary, data, cold_settings, transport, value, index) for index in range(args.cold_samples)
     ]
@@ -312,7 +317,7 @@ def run(data, settings, args, transport, ca_cert):
         "value_bytes": value_size,
         "key_distribution": "one hot read key and one overwrite key per client; even 50/50 mix",
         "ttl_ms_on_each_write": args.ttl_ms,
-        "cold_fixture_keys": cold_padding_keys + 1,
+        "cold_fixture_keys": 2 * cold_padding_keys + 1,
         "cold_read_samples": len(cold_reads),
         "cold_verified_samples": len(verified_cold_reads),
         "cold_read_evidence": cold_reads,

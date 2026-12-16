@@ -39,16 +39,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !address.ip().is_loopback() && tls.is_none() {
         return Err("KVSLATE_LISTEN must be a loopback address or use authenticated TLS".into());
     }
-    let (store, prefix, backend) = object_store(password.as_ref())?;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let managed = match args.as_slice() {
+        [mode, ticket] if mode == "managed-launch" => {
+            Some(kvslate::failover::Managed::claim(uuid::Uuid::parse_str(ticket)?).await?)
+        }
+        _ => None,
+    };
+    let (store, prefix, backend, address) = match &managed {
+        Some(launch) => {
+            let backend = if launch.local {
+                Backend::Local(std::path::PathBuf::new())
+            } else {
+                Backend::S3(String::new())
+            };
+            if !launch.address.ip().is_loopback() && tls.is_none()
+                || !launch.local && password.as_ref().is_none_or(bytes::Bytes::is_empty)
+            {
+                return Err("managed listener requires authenticated TLS for remote access".into());
+            }
+            (
+                launch.store.clone(),
+                launch.prefix.clone(),
+                backend,
+                launch.address,
+            )
+        }
+        None => {
+            let (store, prefix, backend) = object_store(password.as_ref())?;
+            (store, prefix, backend, address)
+        }
+    };
     match args.as_slice() {
         [] => {}
+        _ if managed.is_some() => {}
         [mode] if mode == "inventory" => {
             println!("{}", kvslate::operations::inventory(store, prefix).await?);
             return Ok(());
         }
         [mode, id] if mode == "inspect-checkpoint" => {
             println!("{}", kvslate::operations::inspect_checkpoint(store, prefix, id.parse()?).await?);
+            return Ok(());
+        }
+        [mode, id] if mode == "checkpoint-position" => {
+            let position = kvslate::operations::checkpoint_position(store, prefix, id.parse()?).await?;
+            println!("{} {}", position.stream, position.next);
+            return Ok(());
+        }
+        [mode, destination] if mode == "verify-changes" => {
+            let records = kvslate::operations::verify_changes(store, prefix, Path::parse(destination)?).await?;
+            println!("verified {records} change records");
             return Ok(());
         }
         [mode] if mode == "checkpoint" => {
@@ -68,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("conditional create verified");
             return Ok(());
         }
-        _ => return Err("usage: kvslated [inventory | checkpoint | inspect-checkpoint CHECKPOINT | restore CHECKPOINT DESTINATION [--local-dir DIRECTORY | --s3-bucket BUCKET --region REGION] | probe-conditional-create]".into()),
+        _ => return Err("usage: kvslated [inventory | checkpoint | checkpoint-position CHECKPOINT | inspect-checkpoint CHECKPOINT | verify-changes DESTINATION | restore CHECKPOINT DESTINATION [--local-dir DIRECTORY | --s3-bucket BUCKET --region REGION] | probe-conditional-create]".into()),
     }
     let flush = optional_env("KVSLATE_FLUSH_MS")?
         .map(|value| value.parse::<u64>())
@@ -87,6 +127,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if point_read_slots > kvslate::server::MAX_POINT_READ_SLOTS {
         return Err("KVSLATE_POINT_READ_SLOTS must be between 0 and 8".into());
     }
+    let cluster_enabled = match optional_env("KVSLATE_CLUSTER")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => return Err("KVSLATE_CLUSTER must be 0 or 1".into()),
+    };
+    let capture_enabled = match optional_env("KVSLATE_CHANGE_CAPTURE")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => return Err("KVSLATE_CHANGE_CAPTURE must be 0 or 1".into()),
+    };
     let mut metrics_output = std::env::var_os("KVSLATE_METRICS_FILE")
         .map(|path| {
             std::fs::OpenOptions::new()
@@ -101,6 +151,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(|value| value.parse::<u64>())
         .transpose()?
         .unwrap_or(0);
+    let stop_context = match &managed {
+        Some(launch) => launch.stop_context(),
+        None => kvslate::failover::StopContext::standalone(
+            store.clone(),
+            match &backend {
+                Backend::Local(directory) => Some(directory.clone()),
+                Backend::S3(_) => None,
+            },
+            prefix.clone(),
+        ),
+    };
     let builder = Db::builder(prefix, store)
         .with_settings(Settings {
             flush_interval: Some(Duration::from_millis(flush)),
@@ -124,7 +185,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let db = Arc::new(tokio::time::timeout(Duration::from_secs(60), builder.build()).await??);
     kvslate::server::initialize(&db).await?;
+    let cluster = kvslate::server::configure_cluster(&db, cluster_enabled).await?;
+    let replication = kvslate::server::configure_replication(
+        db.clone(),
+        capture_enabled,
+        password.as_ref(),
+        tls.is_some(),
+    )
+    .await?;
+    let serve_capture = capture_enabled
+        && replication
+            .as_ref()
+            .is_none_or(|replication| replication.source());
+    let capture = kvslate::server::configure_capture(&db, serve_capture).await?;
+    if let Some(launch) = &managed {
+        launch.allow_listener().await?;
+    }
     let listener = TcpListener::bind(address).await?;
+    if let Some(launch) = &managed {
+        launch.listening().await?;
+    }
     let app_metrics = slatedb_common::metrics::MetricsRecorderHelper::new(
         metrics.clone(),
         slatedb_common::metrics::MetricLevel::Info,
@@ -141,13 +221,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 metrics = ?recorder.snapshot().all(), "SlateDB metrics");
         }
     });
-    let result = kvslate::server::serve_with_point_reads(
+    let result = kvslate::server::serve_configured(
         db,
         listener,
         password,
         tls,
         &app_metrics,
-        point_read_slots,
+        kvslate::server::EngineOptions {
+            point_read_slots,
+            capture,
+            replication,
+            cluster,
+            stop_context: Some(stop_context),
+        },
         shutdown(),
     )
     .await;

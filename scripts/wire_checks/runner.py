@@ -77,6 +77,8 @@ class Client:
 def fixture_env(data, settings, child_env=None):
     inherited = os.environ if child_env is None else child_env
     environment = {key: value for key, value in inherited.items() if not key.startswith("KVSLATE_")}
+    if capture := inherited.get("KVSLATE_PARITY_CAPTURE"):
+        environment["KVSLATE_CHANGE_CAPTURE"] = capture
     return {**environment, "KVSLATE_LISTEN": "127.0.0.1:0", "KVSLATE_DATA_DIR": str(data), **settings}
 
 

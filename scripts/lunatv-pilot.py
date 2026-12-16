@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -88,6 +89,7 @@ def run(binaries, report):
         def daemon(role, *, persistent=False, tls=False):
             options = (
                 "-v", f"{binaries}:/pilot:ro", "-e", "KVSLATE_DATA_DIR=/state",
+                "-e", f"KVSLATE_CHANGE_CAPTURE={os.environ.get('KVSLATE_PARITY_CAPTURE', '0')}",
                 "-e", "KVSLATE_LISTEN=127.0.0.1:6379", "-e", f"KVSLATE_PASSWORD={DB_PASSWORD}",
             )
             if persistent:

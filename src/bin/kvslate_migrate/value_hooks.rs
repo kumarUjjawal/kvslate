@@ -3,9 +3,14 @@
 //! The server-side copy, dump and restore contracts live in the parity plan.
 //! The importer reads through RESP, so these hooks depend on the wire connection.
 
+use redis::{FromRedisValue, Value};
+use std::collections::BTreeMap;
+
 use sha2::{Digest, Sha256};
 
-use super::{Connection, Data, Extraction, Fingerprint, Kind, Result, read_collection, read_hash};
+use super::{
+    Connection, Data, Extraction, Fingerprint, HashField, Kind, Result, read_collection, read_hash,
+};
 
 pub(super) trait MigrationValue {
     type Payload: ?Sized;
@@ -27,9 +32,32 @@ pub(super) fn fingerprint<T: MigrationValue>(value: &T::Payload, deadline: i64) 
     }
 }
 
-fn add(digest: &mut Sha256, bytes: &[u8]) {
+pub(super) fn add(digest: &mut Sha256, bytes: &[u8]) {
     digest.update((bytes.len() as u64).to_be_bytes());
     digest.update(bytes);
+}
+
+pub(super) fn info_map(values: Vec<Value>) -> Result<BTreeMap<String, Value>> {
+    let mut map = BTreeMap::new();
+    let mut values = values.into_iter();
+    while let Some(label) = values.next() {
+        let label = String::from_redis_value(&label)?;
+        let value = values.next().ok_or("odd information reply")?;
+        if map.insert(label, value).is_some() {
+            return Err("duplicate label in information reply".into());
+        }
+    }
+    Ok(map)
+}
+
+pub(super) fn info_field<T: FromRedisValue>(
+    info: &BTreeMap<String, Value>,
+    name: &str,
+) -> Result<T> {
+    let value = info
+        .get(name)
+        .ok_or_else(|| format!("information reply omitted {name}"))?;
+    Ok(T::from_redis_value(value)?)
 }
 
 pub(super) struct StringValue;
@@ -54,13 +82,23 @@ impl MigrationValue for StringValue {
 pub(super) struct HashValue;
 
 impl MigrationValue for HashValue {
-    type Payload = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+    type Payload = std::collections::BTreeMap<Vec<u8>, HashField>;
     const KIND: Kind = Kind::Hash;
 
     fn migration_read(conn: &mut Connection, key: &[u8]) -> Result<Extraction> {
-        let hash = read_hash(conn, key)?;
-        if let Extraction::Present(Data::Hash(fields)) = &hash {
-            reject_field_deadlines(conn, key, fields.keys().map(Vec::as_slice))?;
+        let mut hash = read_hash(conn, key)?;
+        if let Extraction::Present(Data::Hash(fields)) = &mut hash {
+            read_field_deadlines(conn, key, fields.iter_mut())?;
+            // These are the destination's per-hash storage limits.
+            let mut deadlines = std::collections::BTreeSet::new();
+            let mut timed = 0;
+            for field in fields.values().filter(|field| field.deadline >= 0) {
+                deadlines.insert(field.deadline);
+                timed += 1;
+                if deadlines.len() > 512 || timed > 4096 {
+                    return Ok(Extraction::Oversize);
+                }
+            }
         }
         Ok(hash)
     }
@@ -68,29 +106,23 @@ impl MigrationValue for HashValue {
     fn migration_verify(fields: &Self::Payload, digest: &mut Sha256) {
         for (field, value) in fields {
             add(digest, field);
-            add(digest, value);
+            add(digest, &value.value);
+            digest.update(value.deadline.to_be_bytes());
         }
     }
 }
 
-fn reject_field_deadlines<'a>(
+fn read_field_deadlines<'a>(
     conn: &mut Connection,
     key: &[u8],
-    fields: impl Iterator<Item = &'a [u8]>,
+    fields: impl Iterator<Item = (&'a Vec<u8>, &'a mut HashField)>,
 ) -> Result<()> {
     use super::{MAX_FRAME, bulk_size};
 
     let supported = if let Some(supported) = conn.hash_field_expiry {
         supported
     } else {
-        let info: Vec<Option<redis::Value>> = redis::cmd("COMMAND")
-            .arg("INFO")
-            .arg("HPEXPIRETIME")
-            .query(conn)?;
-        let [command] = info.as_slice() else {
-            return Err("invalid COMMAND INFO HPEXPIRETIME reply".into());
-        };
-        let supported = command.is_some();
+        let supported = super::namespaces::command_supported(conn, "HPEXPIRETIME")?;
         conn.hash_field_expiry = Some(supported);
         supported
     };
@@ -102,7 +134,7 @@ fn reject_field_deadlines<'a>(
     while fields.peek().is_some() {
         let mut batch = Vec::new();
         let mut bytes = base;
-        while let Some(field) = fields.peek() {
+        while let Some((field, _)) = fields.peek() {
             let next = bytes + bulk_size(field.len());
             if batch.len() == 256 || (next > MAX_FRAME && !batch.is_empty()) {
                 break;
@@ -118,13 +150,18 @@ fn reject_field_deadlines<'a>(
             .arg(key)
             .arg("FIELDS")
             .arg(batch.len())
-            .arg(&batch)
+            .arg(
+                batch
+                    .iter()
+                    .map(|(field, _)| field.as_slice())
+                    .collect::<Vec<_>>(),
+            )
             .query(conn)?;
         if times.len() != batch.len() || times.iter().any(|&time| time < -1) {
             return Err("hash fields changed during deadline verification".into());
         }
-        if times.iter().any(|&time| time >= 0) {
-            return Err("hash field deadlines are unsupported by the importer".into());
+        for ((_, field), time) in batch.into_iter().zip(times) {
+            field.deadline = time;
         }
     }
     Ok(())

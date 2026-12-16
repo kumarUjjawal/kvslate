@@ -20,17 +20,38 @@ python3 scripts/qualification-check.py
 python3 scripts/tls-check.py
 python3 scripts/backup-check.py
 python3 scripts/client-smoke.py
+PYTHONPATH=scripts python3 -m wire_checks.replication --faults
+PYTHONPATH=scripts python3 -m wire_checks.failover --faults
 python3 scripts/qualification.py --tls >target/parity-f0/qualification.json
 
 # Build the last format-1-only revision used for compatibility testing.
 mkdir "$work/baseline"
 git archive 51bafff | tar -x -C "$work/baseline"
 cargo build --locked --bin kvslated --manifest-path "$work/baseline/Cargo.toml"
-python3 scripts/check.py formats --baseline-binary "$work/baseline/target/debug/kvslated"
+# The historical binary needs an unmarked store for its own format drill.
+KVSLATE_PARITY_CAPTURE=0 python3 scripts/check.py formats --baseline-binary "$work/baseline/target/debug/kvslated"
+KVSLATE_PARITY_CAPTURE=0 PYTHONPATH=scripts python3 -m wire_checks.cluster --faults --clients \
+    --baseline-binary "$work/baseline/target/debug/kvslated"
+PYTHONPATH=scripts python3 -m wire_checks.cluster_move
+PYTHONPATH=scripts python3 -m wire_checks.cluster_move --faults
+PYTHONPATH=scripts python3 -m wire_checks.cluster_live
+PYTHONPATH=scripts python3 -m wire_checks.cluster_live --faults
+PYTHONPATH=scripts python3 -m wire_checks.cluster_live_clients
 
 # This runs the fault and TTL checks before the full copy and SIGKILL verification.
+daemon="$root/target/debug/kvslated"
+if [[ ${KVSLATE_PARITY_CAPTURE:-0} == 1 ]]; then
+    # The migration fixture deliberately starts its daemon with a clean environment.
+    daemon="$work/kvslated-capture"
+    cat >"$daemon" <<'DAEMON'
+#!/bin/sh
+export KVSLATE_CHANGE_CAPTURE=1
+exec "$(dirname "$0")/../../debug/kvslated" "$@"
+DAEMON
+    chmod +x "$daemon"
+fi
 python3 scripts/kvrocks-migration.py --keys 1000 \
-    --importer target/debug/kvslate-migrate --daemon target/debug/kvslated
+    --importer target/debug/kvslate-migrate --daemon "$daemon"
 
 # Build the active source for the same pinned Linux arm64 image as the LunaTV pilot.
 runtime=$(PYTHONPATH=scripts python3 -c 'import runpy; print(runpy.run_path("scripts/lunatv-pilot.py")["RUNTIME"])')

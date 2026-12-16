@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+: "${KVSLATE_FAILOVER_CONFIG:?set the shared failover configuration path}"
+: "${KVSLATE_FAILOVER_TARGET:?set the target index for this host}"
+: "${CREDENTIALS_DIRECTORY:?start with systemd credentials}"
+
+KVSLATE_PASSWORD=$(cat "$CREDENTIALS_DIRECTORY/redis-password")
+: "${KVSLATE_PASSWORD:?the Redis password is empty}"
+KVSLATE_TLS_CERT="$CREDENTIALS_DIRECTORY/tls-certificate"
+KVSLATE_TLS_KEY="$CREDENTIALS_DIRECTORY/tls-key"
+export KVSLATE_PASSWORD KVSLATE_TLS_CERT KVSLATE_TLS_KEY
+
+if [ -f "$CREDENTIALS_DIRECTORY/redis-operator-password" ]; then
+    KVSLATE_OPERATOR_PASSWORD=$(cat "$CREDENTIALS_DIRECTORY/redis-operator-password")
+    export KVSLATE_OPERATOR_PASSWORD
+fi
+
+exec /usr/local/bin/kvslated managed-launch "$1"

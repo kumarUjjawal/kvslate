@@ -1,0 +1,25 @@
+[Unit]
+Description=Kvslate managed writer invocation %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=kvslate
+DynamicUser=yes
+EnvironmentFile=/etc/kvslate/failover-writer.env
+LoadCredential=redis-password:/etc/kvslate/password
+LoadCredential=tls-certificate:/etc/kvslate/tls.crt
+LoadCredential=tls-key:/etc/kvslate/tls.key
+ExecStart=/usr/local/libexec/kvslated-failover-start %i
+Restart=no
+TimeoutStopSec=45s
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=1024
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

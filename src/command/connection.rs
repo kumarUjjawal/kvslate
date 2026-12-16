@@ -7,6 +7,7 @@ pub(crate) enum ConnectionCommand {
     Echo(Bytes),
     Quit,
     Time,
+    Admin(crate::admin::Command),
     Reset,
     Info(Vec<Bytes>),
     Diagnostic(DiagnosticCommand),
@@ -38,6 +39,15 @@ pub(super) static SPECS: &[Spec] = &[
         a[0].clone()
     ))),
     spec!("quit", 1, 0, 0, 0, false, |_a| connection(Quit)),
+    spec!("shutdown", -1, MANY, 0, 0, false, |a| connection(Admin(
+        crate::admin::Command::shutdown(&a)?
+    ))),
+    spec!("bgsave", -1, MANY, 0, 0, false, |a| connection(Admin(
+        crate::admin::Command::bgsave(&a)?
+    ))),
+    spec!("lastsave", 1, 0, 0, 0, false, |_| connection(Admin(
+        crate::admin::Command::LastSave
+    ))),
     spec!("time", 1, 0, 0, 0, false, |_| connection(Time)),
     spec!("reset", 1, 0, 0, 0, false, |_| connection(Reset)),
     spec!("info", -1, MANY, 0, 0, false, |a| connection(Info(a))),
@@ -378,11 +388,68 @@ pub(crate) enum CommandQuery {
     GetKeys(Vec<Bytes>),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RegistryMode {
+    Standalone,
+    Replication,
+    Cluster { replication: bool },
+}
+
+impl RegistryMode {
+    fn extra(self) -> impl Iterator<Item = &'static Spec> {
+        let cluster = if matches!(self, Self::Cluster { .. }) {
+            super::cluster::SPECS
+        } else {
+            &[]
+        };
+        let replication = if matches!(
+            self,
+            Self::Replication | Self::Cluster { replication: true }
+        ) {
+            super::replication::SPECS
+        } else {
+            &[]
+        };
+        cluster.iter().chain(replication)
+    }
+
+    fn contains(self, spec: &Spec) -> bool {
+        !matches!(self, Self::Cluster { .. }) || !spec.name.starts_with("ft.")
+    }
+}
+
 impl CommandQuery {
-    pub(crate) fn reply(self) -> Reply {
+    pub(crate) fn reply(self, mode: RegistryMode) -> Reply {
         match self {
-            Self::Describe(names) => describe(&names),
-            Self::Count => Reply::Integer(specs().count() as i64),
+            Self::Describe(names) => describe(&names, mode),
+            Self::Count => Reply::Integer(
+                specs()
+                    .filter(|spec| mode.contains(spec))
+                    .chain(mode.extra())
+                    .count() as i64,
+            ),
+            Self::GetKeys(args) if matches!(mode, RegistryMode::Cluster { .. }) => {
+                if args[0].eq_ignore_ascii_case(b"ssubscribe") {
+                    return Reply::Array(args[1..].iter().cloned().map(Reply::bulk).collect());
+                }
+                let Some(spec) =
+                    lookup(&args[0])
+                        .filter(|spec| mode.contains(spec))
+                        .or_else(|| {
+                            mode.extra()
+                                .find(|spec| args[0].eq_ignore_ascii_case(spec.name.as_bytes()))
+                        })
+                else {
+                    return Reply::error("ERR Invalid command specified");
+                };
+                get_keys_for(spec, &args)
+            }
+            Self::GetKeys(args)
+                if matches!(mode, RegistryMode::Replication)
+                    && super::replication::lookup(&args[0]).is_some() =>
+            {
+                Reply::error("ERR The command has no key arguments")
+            }
             Self::GetKeys(args) => get_keys(&args),
         }
     }
@@ -415,6 +482,10 @@ pub(super) fn get_keys(args: &[Bytes]) -> Reply {
     let Some(spec) = lookup(&args[0]) else {
         return Reply::error("ERR Invalid command specified");
     };
+    get_keys_for(spec, args)
+}
+
+pub(super) fn get_keys_for(spec: &Spec, args: &[Bytes]) -> Reply {
     if spec.step == 0 && spec.key_query.is_none() {
         return Reply::error("ERR The command has no key arguments");
     }
@@ -424,6 +495,10 @@ pub(super) fn get_keys(args: &[Bytes]) -> Reply {
     if let Some(query) = spec.key_query {
         return query(spec, &args[1..]);
     }
+    get_keys_with_step(spec, args, spec.step as usize)
+}
+
+pub(super) fn get_keys_with_step(spec: &Spec, args: &[Bytes], step: usize) -> Reply {
     let last = if spec.last_key < 0 {
         args.len()
             .saturating_sub(spec.last_key.unsigned_abs() as usize)
@@ -432,25 +507,38 @@ pub(super) fn get_keys(args: &[Bytes]) -> Reply {
     };
     Reply::Array(
         (spec.first_key as usize..=last)
-            .step_by(spec.step as usize)
+            .step_by(step)
             .map(|position| Reply::bulk(args[position].clone()))
             .collect(),
     )
 }
 
-fn describe(names: &[Bytes]) -> Reply {
+fn describe(names: &[Bytes], mode: RegistryMode) -> Reply {
     fn info(spec: &Spec) -> Reply {
         let mut flags = Vec::new();
-        if spec.last_key != 0 || spec.key_query.is_some() {
+        let search = spec.name.starts_with("ft.");
+        if search || spec.last_key != 0 || spec.key_query.is_some() {
             flags.push(Reply::Simple(if spec.writes {
                 "write"
             } else {
                 "readonly"
             }));
         }
+        if search {
+            if spec.writes {
+                flags.extend([
+                    Reply::Simple("exclusive"),
+                    Reply::Simple("no-multi"),
+                    Reply::Simple("no-script"),
+                ]);
+            }
+            if matches!(spec.name, "ft.create" | "ft.tagvals") {
+                flags.push(Reply::Simple("slow"));
+            }
+        }
         if spec.blocking {
             flags.push(Reply::Simple("blocking"));
-            if spec.last_key == 0 {
+            if spec.last_key == 0 && spec.name != "wait" {
                 flags.push(Reply::Simple("movablekeys"));
             }
         }
@@ -468,7 +556,10 @@ fn describe(names: &[Bytes]) -> Reply {
         ])
     }
     Reply::Array(if names.is_empty() {
-        let mut entries: Vec<_> = specs().collect();
+        let mut entries: Vec<_> = specs()
+            .filter(|spec| mode.contains(spec))
+            .chain(mode.extra())
+            .collect();
         entries.sort_by_key(|spec| {
             LEGACY_ORDER
                 .iter()
@@ -479,7 +570,15 @@ fn describe(names: &[Bytes]) -> Reply {
     } else {
         names
             .iter()
-            .map(|name| lookup(name).map_or(Reply::Bulk(None), info))
+            .map(|name| {
+                lookup(name)
+                    .filter(|spec| mode.contains(spec))
+                    .or_else(|| {
+                        mode.extra()
+                            .find(|spec| name.eq_ignore_ascii_case(spec.name.as_bytes()))
+                    })
+                    .map_or(Reply::Bulk(None), info)
+            })
             .collect()
     })
 }
@@ -563,10 +662,6 @@ pub(super) fn review_error(name: &[u8]) -> Option<Reply> {
             "APPLYBATCH is unsupported because SlateDB cannot apply RocksDB write batches",
         ),
         (
-            b"BGSAVE",
-            "BGSAVE uses an offline Kvslate checkpoint via kvslated checkpoint",
-        ),
-        (
             b"COMPACT",
             "COMPACT is unsupported because SlateDB manages compaction in the background",
         ),
@@ -603,10 +698,6 @@ pub(super) fn review_error(name: &[u8]) -> Option<Reply> {
             "KPROFILE is unsupported for RocksDB profiling. Use LATENCY and SLOWLOG for command timing",
         ),
         (
-            b"LASTSAVE",
-            "LASTSAVE is unsupported because Kvslate has no last background save timestamp",
-        ),
-        (
             b"PERFLOG",
             "PERFLOG is unsupported for RocksDB events. Use LATENCY, SLOWLOG and STATS",
         ),
@@ -617,10 +708,6 @@ pub(super) fn review_error(name: &[u8]) -> Option<Reply> {
         (
             b"RDB",
             "RDB is unsupported because Kvslate checkpoints are SlateDB data",
-        ),
-        (
-            b"SHUTDOWN",
-            "SHUTDOWN requires the daemon supervisor. Send SIGTERM for a graceful shutdown",
         ),
         (
             b"SST",

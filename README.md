@@ -6,32 +6,54 @@ It supports a subset of Redis 7.2 commands and has additional commands.
 
 ## When to use Kvslate
 
-Use Kvslate for persistent key-value data that uses the [supported commands](docs/commands/README.md).
-Use S3 when a replacement writer must recover without the previous writer's local disk.
-Use local storage for single-host development.
+Kvslate is applicable to a deployment with all these properties:
 
-Use another server for Redis replication, Sentinel, Cluster, or workloads that require a reply before durable storage.
+- The workload stores persistent key-value data.
+- The workload uses only the [supported commands](docs/commands/README.md).
+- Each client can wait for durable storage before it gets a reply.
+
+Kvslate is not applicable to a deployment with one of these properties:
+
+- The workload must get a reply before the data is durable.
+- The deployment requires Sentinel.
+- The deployment requires failover of a cluster shard.
+- The deployment requires ASK redirects or search in cluster mode.
+
 Kvslate serves each store from one active writer.
+The store is on S3 or on the local file system.
+With S3, a replacement writer can recover without the local disk of the previous writer.
+Local storage is for development on one host.
+
+[Replication](docs/commands/replication.md) supports read-only Kvslate replicas and supervised promotion.
+[Standalone failover](docs/commands/failover.md) uses a separate supervisor and one stable client endpoint.
+
+[Cluster mode](docs/commands/cluster.md) routes slots across independent primaries. It serves DB 0.
+Shard replicas are read-only. Shard replicas and slot transfers use TLS.
+Cluster mode supports an offline slot transfer and a live slot transfer.
+Each transfer accepts a slot image of at most 4,096 rows and less than 2 MiB.
+A live transfer keeps the source writable during the copy.
 
 ## Status
 
 Kvslate is a preview. The project supports the `main` branch.
-See the [security policy](SECURITY.md) to report a vulnerability.
+The [security policy](SECURITY.md) tells you how to report a vulnerability.
 
 ## Quick start
 
-Install Rust and `redis-cli`. From the repository root, start Kvslate.
+1. Install Rust and `redis-cli`.
+2. From the repository root, start Kvslate.
 
-```sh
-cargo run --locked --bin kvslated
-```
+   ```sh
+   cargo run --locked --bin kvslated
+   ```
 
-Wait for `READY`. In a second terminal, send these commands.
+3. Wait for `READY`.
+4. In a second terminal, send these commands.
 
-```sh
-redis-cli SET greeting hello
-redis-cli GET greeting
-```
+   ```sh
+   redis-cli SET greeting hello
+   redis-cli GET greeting
+   ```
 
 The second command returns `hello`. The default listener uses loopback and port 6379.
 
@@ -46,13 +68,18 @@ Set environment variables before you start `kvslated`.
 | `KVSLATE_S3_BUCKET`, `KVSLATE_S3_PREFIX`, `AWS_REGION` | S3 store location. Set all three for S3 mode. Use a dedicated prefix and workload credentials. |
 | `KVSLATE_PASSWORD` | Password for the `default` user. S3 mode and TLS require it. |
 | `KVSLATE_TLS_CERT`, `KVSLATE_TLS_KEY` | Paths to a PEM certificate chain and private key. Set both for TLS. Listeners outside loopback require authenticated TLS. |
-| `KVSLATE_OPERATOR_PASSWORD` | Optional password for the `operator` user. It must differ from the default password. |
-| `KVSLATE_FLUSH_MS` | Write-ahead log flush interval. The default is 10 ms locally or 100 ms on S3. The range is 1 to 2,000 ms. |
-| `KVSLATE_CACHE_MIB` | SlateDB cache size in MiB. The default is 0, which disables the cache. |
-| `KVSLATE_POINT_READ_SLOTS` | Concurrent snapshot slots for standalone `GET`. The range is 0 to 8. The default is 0. |
+| `KVSLATE_OPERATOR_PASSWORD` | Optional password for the `operator` user. It must be different from the default password. |
+| `KVSLATE_FLUSH_MS` | Flush interval of the write-ahead log. The default is 10 ms for local storage or 100 ms for S3. The range is 1 to 2,000 ms. |
+| `KVSLATE_CACHE_MIB` | Size of the SlateDB cache in MiB. The default is 0. A value of 0 disables the cache. |
+| `KVSLATE_CHANGE_CAPTURE` | Durable change capture. To enable it, set the variable to `1`. The default is `0`. |
+| `KVSLATE_CLUSTER` | For cluster mode, set the variable to `1`. Activation requires an empty prefix. An operator password is necessary to set the topology. The default is `0`. |
+| `KVSLATE_REPLICATION` | To enable replication, set the variable to `1` on the two peers. Replication requires change capture, TLS, and an operator password. The default is `0`. |
+| `KVSLATE_REPLICATION_CA` | Path to the PEM CA certificates that authenticate the upstream TLS endpoint. Replication mode requires this variable. |
+| `KVSLATE_FAILOVER_CONFIG`, `KVSLATE_FAILOVER_TARGET` | Path to the shared failover JSON and the local target index for a managed writer. The [standalone failover](docs/commands/failover.md) page gives the details. |
+| `KVSLATE_POINT_READ_SLOTS` | Number of concurrent snapshot slots for standalone `GET`. The range is 0 to 8. The default is 0. |
 | `KVSLATE_CONFIG_FILE` | Optional path for persistent [diagnostic settings](docs/commands/connection.md#diagnostics). |
 | `KVSLATE_METRICS_FILE` | Optional new file for JSON Lines metrics at startup and shutdown. |
-| `RUST_LOG` | Log filter. `kvslate=debug` includes storage metrics. |
+| `RUST_LOG` | Log filter. The value `kvslate=debug` includes storage metrics. |
 
 ## Commands
 
@@ -62,9 +89,12 @@ Set environment variables before you start `kvslated`.
 | Keyspace | [Keys, expiry and namespaces](docs/commands/keys.md), [scans](docs/commands/scans.md) |
 | Connections | [Connection, administration and transactions](docs/commands/connection.md), [Pub/Sub](docs/commands/pubsub.md), [streams](docs/commands/streams.md) |
 | Additional types | [JSON](docs/commands/json.md), [Bloom filters](docs/commands/bloom.md), [sorted integers](docs/commands/sortedint.md), [t-digest](docs/commands/tdigest.md), [time series](docs/commands/timeseries.md) |
+| Scripts and search | [Lua scripting](docs/commands/scripting.md), [search](docs/commands/search.md) |
+| Deployment | [Cluster](docs/commands/cluster.md), [replication](docs/commands/replication.md), [standalone failover](docs/commands/failover.md) |
 
-Run `COMMAND` for the registry on your server. See the [command index](docs/commands/README.md) for common client rules.
-See the [architecture](docs/architecture.md) for storage, limits, and recovery.
+To get the command registry of your server, send `COMMAND`.
+The [command index](docs/commands/README.md) gives the common client rules.
+The [architecture](docs/architecture.md) page describes storage, limits, and recovery.
 
 ## License
 

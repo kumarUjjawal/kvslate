@@ -5,9 +5,25 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redis::{Cmd, ConnectionLike, Parser, RedisResult, Value};
+#[path = "kvslate_migrate/functions.rs"]
+mod functions;
+#[path = "kvslate_migrate/json.rs"]
+mod json;
+#[path = "kvslate_migrate/namespaces.rs"]
+mod namespaces;
+#[path = "kvslate_migrate/sortedint.rs"]
+mod sortedint;
+#[path = "kvslate_migrate/stream.rs"]
+mod stream;
+#[path = "kvslate_migrate/timeseries.rs"]
+mod timeseries;
 #[path = "kvslate_migrate/value_hooks.rs"]
 mod value_hooks;
 
+use json::JsonValue;
+use sortedint::SortedIntValue;
+use stream::StreamValue;
+use timeseries::TimeSeriesValue;
 use value_hooks::{
     HashValue, ListValue, MigrationValue, SetValue, SortedSetValue, StringValue, fingerprint,
 };
@@ -33,23 +49,12 @@ fn connect(address: SocketAddr, password_env: &str) -> Result<Connection> {
     let password = match std::env::var(password_env) {
         Ok(password) => Some(password),
         Err(std::env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
+        Err(_) => return Err("endpoint password has invalid encoding".into()),
     };
-    let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    stream.set_nodelay(true)?;
-    let mut connection = Connection {
-        stream,
-        parser: Parser::new(),
-        open: true,
-        hash_field_expiry: None,
-    };
-    if let Some(password) = password {
-        redis::cmd("AUTH").arg(password).exec(&mut connection)?;
-    }
-    redis::cmd("SELECT").arg(0).exec(&mut connection)?;
-    Ok(connection)
+    Connection::open(
+        address,
+        password.as_deref().map(|value| (None, value.as_bytes())),
+    )
 }
 
 // Use redis-rs framing and reply conversion with a read budget around its
@@ -62,6 +67,33 @@ struct Connection {
 }
 
 impl Connection {
+    fn open(address: SocketAddr, credentials: Option<(Option<&str>, &[u8])>) -> Result<Self> {
+        let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        stream.set_nodelay(true)?;
+        let mut connection = Connection {
+            stream,
+            parser: Parser::new(),
+            open: true,
+            hash_field_expiry: None,
+        };
+        if let Some((user, password)) = credentials {
+            let mut auth = redis::cmd("AUTH");
+            if let Some(user) = user {
+                auth.arg(user);
+            }
+            auth.arg(password)
+                .exec(&mut connection)
+                .map_err(|_| "endpoint authentication failed")?;
+        }
+        redis::cmd("SELECT")
+            .arg(0)
+            .exec(&mut connection)
+            .map_err(|_| "endpoint refused SELECT 0")?;
+        Ok(connection)
+    }
+
     fn reply(&mut self) -> RedisResult<Value> {
         let result = self
             .parser
@@ -158,6 +190,10 @@ enum Kind {
     Set,
     List,
     Zset,
+    Stream,
+    Json,
+    SortedInt,
+    TimeSeries,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,10 +205,14 @@ struct Fingerprint {
 
 enum Data {
     String(Vec<u8>),
-    Hash(BTreeMap<Vec<u8>, Vec<u8>>),
+    Hash(BTreeMap<Vec<u8>, HashField>),
     Set(Vec<Vec<u8>>),
     List(Vec<Vec<u8>>),
     Zset(BTreeMap<Vec<u8>, u64>),
+    Stream(StreamValue),
+    Json(Vec<u8>),
+    SortedInt(Vec<u64>),
+    TimeSeries(TimeSeriesValue),
 }
 
 impl Data {
@@ -183,6 +223,10 @@ impl Data {
             Data::Set(members) => fingerprint::<SetValue>(members, deadline),
             Data::List(items) => fingerprint::<ListValue>(items, deadline),
             Data::Zset(items) => fingerprint::<SortedSetValue>(items, deadline),
+            Data::Stream(stream) => fingerprint::<StreamValue>(stream, deadline),
+            Data::Json(value) => fingerprint::<JsonValue>(value, deadline),
+            Data::SortedInt(values) => fingerprint::<SortedIntValue>(values, deadline),
+            Data::TimeSeries(series) => fingerprint::<TimeSeriesValue>(series, deadline),
         }
     }
 }
@@ -208,11 +252,17 @@ enum Extraction {
     Present(Data),
     Missing,
     Oversize,
+    Unsupported(&'static str),
+}
+
+struct HashField {
+    value: Vec<u8>,
+    deadline: i64,
 }
 
 fn read_hash(conn: &mut Connection, key: &[u8]) -> Result<Extraction> {
     let mut cursor = b"0".to_vec();
-    let mut fields = BTreeMap::new();
+    let mut fields: BTreeMap<Vec<u8>, HashField> = BTreeMap::new();
     let mut bytes = 0usize;
     for _ in 0..MAX_PAGES {
         let (next, pairs) = scan(conn, Some(("HSCAN", key)), &cursor)?;
@@ -223,7 +273,7 @@ fn read_hash(conn: &mut Connection, key: &[u8]) -> Result<Extraction> {
         while let Some(field) = pairs.next() {
             let value = pairs.next().unwrap();
             if let Some(previous) = fields.get(&field) {
-                if previous != &value {
+                if previous.value != value {
                     return Err("HSCAN returned conflicting values for a field".into());
                 }
                 continue;
@@ -232,7 +282,13 @@ fn read_hash(conn: &mut Connection, key: &[u8]) -> Result<Extraction> {
             if bytes > HASH_BUDGET {
                 return Ok(Extraction::Oversize);
             }
-            fields.insert(field, value);
+            fields.insert(
+                field,
+                HashField {
+                    value,
+                    deadline: -1,
+                },
+            );
         }
         if next == b"0" {
             return Ok(Extraction::Present(Data::Hash(fields)));
@@ -296,9 +352,21 @@ fn read_record(conn: &mut Connection, key: &[u8], stats: &mut Stats) -> Result<R
         "set" => SetValue::migration_read(conn, key),
         "list" => ListValue::migration_read(conn, key),
         "zset" => SortedSetValue::migration_read(conn, key),
+        "stream" => StreamValue::migration_read(conn, key),
+        "json" | "ReJSON-RL" => JsonValue::migration_read(conn, key),
+        "sortedint" => SortedIntValue::migration_read(conn, key),
+        "timeseries" => TimeSeriesValue::migration_read(conn, key),
         _ => {
-            *stats.unsupported_types.entry(kind).or_default() += 1;
-            return Ok(Record::Unsupported);
+            let reason = match kind.as_str() {
+                "MBbloom--" => "Bloom commands do not export the filter bitsets",
+                "TDIS-TYPE" => "t-digest commands do not export the sketch centroids",
+                "hyperloglog" => "native HyperLogLog commands do not export the registers",
+                "bitmap" => {
+                    "native bitmap type and bitfield semantics cannot be preserved by string restore"
+                }
+                _ => "no exact migration hook for this type",
+            };
+            return Ok(stats.reject(key, kind, reason));
         }
     };
     if !conn.is_open() {
@@ -317,8 +385,9 @@ fn read_record(conn: &mut Connection, key: &[u8], stats: &mut Stats) -> Result<R
     }
     let data = match data? {
         Extraction::Present(data) => data,
-        Extraction::Missing => return Err("GET returned nil for a live string".into()),
+        Extraction::Missing => return Err("value read returned nil for a live key".into()),
         Extraction::Oversize => return Ok(Record::Oversize(kind)),
+        Extraction::Unsupported(reason) => return Ok(stats.reject(key, kind, reason)),
     };
     if let Data::Hash(fields) = &data {
         let length: usize = redis::cmd("HLEN").arg(key).query(conn)?;
@@ -339,6 +408,10 @@ struct Stats {
     sets: usize,
     lists: usize,
     zsets: usize,
+    streams: usize,
+    json: usize,
+    sortedints: usize,
+    timeseries: usize,
     persistent: usize,
     expiring: usize,
     expired_during_scan: usize,
@@ -362,6 +435,16 @@ struct Stats {
 }
 
 impl Stats {
+    fn reject(&mut self, key: &[u8], kind: String, reason: &str) -> Record {
+        eprintln!(
+            "unsupported key {} ({}): {reason}",
+            key_name(key),
+            kind.escape_default()
+        );
+        *self.unsupported_types.entry(kind).or_default() += 1;
+        Record::Unsupported
+    }
+
     fn record(&mut self, key: &[u8], data: &Data, deadline: i64) {
         self.max_key_bytes = self.max_key_bytes.max(key.len());
         match data {
@@ -375,10 +458,23 @@ impl Stats {
                 let mut total = 0;
                 for (field, value) in fields {
                     self.max_field_bytes = self.max_field_bytes.max(field.len());
-                    self.max_field_value_bytes = self.max_field_value_bytes.max(value.len());
-                    total += field.len() + value.len();
+                    self.max_field_value_bytes = self.max_field_value_bytes.max(value.value.len());
+                    total += field.len() + value.value.len();
                 }
                 self.max_hash_payload_bytes = self.max_hash_payload_bytes.max(total);
+            }
+            Data::Json(_) => self.json += 1,
+            Data::TimeSeries(series) => {
+                self.timeseries += 1;
+                self.max_collection_items = self.max_collection_items.max(series.len());
+            }
+            Data::SortedInt(values) => {
+                self.sortedints += 1;
+                self.max_collection_items = self.max_collection_items.max(values.len());
+            }
+            Data::Stream(stream) => {
+                self.streams += 1;
+                self.max_collection_items = self.max_collection_items.max(stream.len());
             }
             Data::Zset(items) => {
                 self.zsets += 1;
@@ -427,6 +523,20 @@ impl Stats {
     }
 }
 
+fn key_name(key: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    if key.len() <= 256 {
+        format!("b\"{}\"", key.escape_ascii())
+    } else {
+        format!(
+            "b\"{}\"… ({} bytes, SHA-256 {:x})",
+            key[..256].escape_ascii(),
+            key.len(),
+            Sha256::digest(key)
+        )
+    }
+}
+
 fn bulk_size(bytes: usize) -> usize {
     bytes + decimal_width(bytes) + 5
 }
@@ -448,11 +558,33 @@ fn read_requests_fit(key: &[u8], data: &Data) -> bool {
             + bulk_size(decimal_width(usize::from(HASH_SCAN_COUNT)));
         return collection_scan <= MAX_FRAME && expiry_read <= MAX_FRAME;
     }
-    if let Data::List(_) = data {
-        let list_read = 4 + bulk_size("LRANGE".len()) + key_size + bulk_size(1) + bulk_size(2);
-        return list_read <= MAX_FRAME && expiry_read <= MAX_FRAME;
-    }
-    expiry_read <= MAX_FRAME
+    let body = match data {
+        Data::List(_) => bulk_size("LRANGE".len()) + bulk_size(1) + bulk_size(2),
+        Data::Stream(_) => {
+            bulk_size("XRANGE".len())
+                + bulk_size(42)
+                + bulk_size(1)
+                + bulk_size("COUNT".len())
+                + bulk_size(2)
+        }
+        Data::SortedInt(_) => {
+            bulk_size("SIRANGEBYVALUE".len())
+                + bulk_size(21)
+                + bulk_size(20)
+                + bulk_size("LIMIT".len())
+                + bulk_size(1)
+                + bulk_size(2)
+        }
+        Data::TimeSeries(_) => {
+            bulk_size("TS.RANGE".len())
+                + bulk_size(19)
+                + bulk_size(1)
+                + bulk_size("COUNT".len())
+                + bulk_size(3)
+        }
+        _ => 0,
+    };
+    body + 4 + key_size <= MAX_FRAME && expiry_read <= MAX_FRAME
 }
 
 // Validate packed command size before building or queuing writes. Stream the
@@ -494,9 +626,51 @@ fn writes(
             if !write_pairs(
                 "HSET",
                 key,
-                fields.iter().map(|(f, v)| (f.as_slice(), v.as_slice())),
+                fields
+                    .iter()
+                    .map(|(f, v)| (f.as_slice(), v.value.as_slice())),
                 &mut emit,
             )? {
+                return Ok(false);
+            }
+            for (field, value) in fields.iter().filter(|(_, value)| value.deadline >= 0) {
+                let timestamp = value.deadline.to_string();
+                let mut command = redis::cmd("HPEXPIREAT");
+                command
+                    .arg(key)
+                    .arg(&timestamp)
+                    .arg("FIELDS")
+                    .arg(1)
+                    .arg(field);
+                let body = bulk_size("HPEXPIREAT".len())
+                    + key_bulk
+                    + bulk_size(timestamp.len())
+                    + bulk_size("FIELDS".len())
+                    + bulk_size(1)
+                    + bulk_size(field.len());
+                if !emit(command, Ack::FieldDeadline, 6, body)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Data::SortedInt(values) => {
+            if !SortedIntValue::writes(key, values, &mut emit)? {
+                return Ok(false);
+            }
+        }
+        Data::Json(value) => {
+            let (cmd, ack, args, body) = JsonValue::write(key, value);
+            if !emit(cmd, ack, args, body)? {
+                return Ok(false);
+            }
+        }
+        Data::TimeSeries(series) => {
+            if !series.writes(key, &mut emit)? {
+                return Ok(false);
+            }
+        }
+        Data::Stream(stream) => {
+            if !stream.writes(key, &mut emit)? {
                 return Ok(false);
             }
         }
@@ -590,6 +764,9 @@ fn write_pairs(
 enum Ack {
     Ok,
     Count(usize),
+    FieldDeadline,
+    Bulk(Vec<u8>),
+    Integer(i64),
 }
 
 struct Writer<'a> {
@@ -624,7 +801,12 @@ impl<'a> Writer<'a> {
         for (ack, reply) in self.expected.drain(..).zip(replies) {
             let valid = match (ack, reply.extract_error()?) {
                 (Ack::Ok, Value::Okay) => true,
+                (Ack::Integer(expected), Value::Int(actual)) => expected == actual,
+                (Ack::Bulk(expected), Value::BulkString(actual)) => expected == actual,
                 (Ack::Count(count), Value::Int(n)) => usize::try_from(n) == Ok(count),
+                (Ack::FieldDeadline, Value::Array(values)) => {
+                    matches!(&values[..], [Value::Int(1)])
+                }
                 _ => false,
             };
             if !valid {
@@ -707,6 +889,7 @@ type Inventory = BTreeMap<Vec<u8>, Option<Fingerprint>>;
 
 fn inventory(
     conn: &mut Connection,
+    key_budget: usize,
     mut visit: impl FnMut(&[u8], &Fingerprint, &Data) -> Result<()>,
 ) -> Result<(Inventory, Stats)> {
     let mut seen = BTreeMap::new();
@@ -722,10 +905,11 @@ fn inventory(
                 continue;
             }
             bytes += 128 + key.len();
-            if bytes > KEY_BUDGET {
+            if bytes > key_budget {
                 return Err("inventory exceeds the key tracking budget".into());
             }
-            let record = read_record(conn, &key, &mut stats)?;
+            let record = read_record(conn, &key, &mut stats)
+                .map_err(|error| format!("key {}: {error}", key_name(&key)))?;
             let fingerprint = match record {
                 Record::Live(data, deadline) => {
                     stats.record(&key, &data, deadline);
@@ -740,12 +924,17 @@ fn inventory(
                         visit(&key, &fingerprint, &data)?;
                         Some(fingerprint)
                     } else {
+                        eprintln!("oversize key {} exceeds the request budget", key_name(&key));
                         match data {
                             Data::String(_) => stats.oversize_strings += 1,
                             Data::Hash(_) => stats.oversize_hashes += 1,
-                            Data::Set(_) | Data::List(_) | Data::Zset(_) => {
-                                stats.oversize_collections += 1
-                            }
+                            Data::Set(_)
+                            | Data::List(_)
+                            | Data::Zset(_)
+                            | Data::Stream(_)
+                            | Data::Json(_)
+                            | Data::SortedInt(_)
+                            | Data::TimeSeries(_) => stats.oversize_collections += 1,
                         }
                         None
                     }
@@ -756,6 +945,11 @@ fn inventory(
                 }
                 Record::Unsupported => None,
                 Record::Oversize(kind) => {
+                    eprintln!(
+                        "oversize key {} ({}) exceeds the extraction budget",
+                        key_name(&key),
+                        kind.escape_default()
+                    );
                     if kind == "hash" {
                         stats.oversize_hashes += 1;
                     } else {
@@ -775,6 +969,7 @@ fn inventory(
 }
 
 fn ensure_empty(conn: &mut Connection) -> Result<()> {
+    functions::require_empty(conn)?;
     let mut cursor = b"0".to_vec();
     for _ in 0..MAX_PAGES {
         let (next, keys) = scan(conn, None, &cursor)?;
@@ -841,24 +1036,26 @@ fn compare(
     Ok(result)
 }
 
-fn copy(source: &mut Connection, targets: &mut [Connection]) -> Result<()> {
-    let started = Instant::now();
-    let (baseline, stats) = inventory(source, |_, _, _| Ok(()))?;
-    let preflight = started.elapsed();
-    println!("source preflight {stats:?}");
-    stats.require_copyable()?;
+fn copy(
+    source: &mut Connection,
+    targets: &mut [Connection],
+    baseline: &Inventory,
+    preflight: Duration,
+) -> Result<()> {
     let started = Instant::now();
     ensure_empty(&mut targets[0])?;
     let empty_check = started.elapsed();
+    functions::require_empty(source)?;
     let mut writer = CopyPool::new(targets);
     let started = Instant::now();
-    let (copied, stats) = inventory(source, |key, fp, data| {
+    let (copied, stats) = inventory(source, KEY_BUDGET, |key, fp, data| {
         if baseline.get(key).and_then(Option::as_ref) != Some(fp) {
             return Err("source changed after preflight".into());
         }
         writer.enqueue(key, data, fp.deadline)
     })?;
     stats.require_copyable()?;
+    functions::require_empty(source)?;
     writer.flush()?;
     let source_walk = started.elapsed().saturating_sub(writer.ack_time);
     let ack_time = writer.ack_time;
@@ -891,11 +1088,13 @@ fn copy(source: &mut Connection, targets: &mut [Connection]) -> Result<()> {
 }
 
 fn verify(source: &mut Connection, target: &mut Connection) -> Result<()> {
+    functions::require_empty(source)?;
+    functions::require_empty(target)?;
     let started = Instant::now();
-    let (expected, source_stats) = inventory(source, |_, _, _| Ok(()))?;
+    let (expected, source_stats) = inventory(source, KEY_BUDGET, |_, _, _| Ok(()))?;
     let source_walk = started.elapsed();
     let started = Instant::now();
-    let (actual, target_stats) = inventory(target, |_, _, _| Ok(()))?;
+    let (actual, target_stats) = inventory(target, KEY_BUDGET, |_, _, _| Ok(()))?;
     let target_walk = started.elapsed();
     println!("source {source_stats:?}");
     println!("target {target_stats:?}");
@@ -919,12 +1118,7 @@ fn verify(source: &mut Connection, target: &mut Connection) -> Result<()> {
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [mode, addr] if mode == "inspect" => {
-            let mut source = connect(addr.parse()?, "KVSLATE_MIGRATE_SOURCE_PASSWORD")?;
-            let (_, stats) = inventory(&mut source, |_, _, _| Ok(()))?;
-            println!("{stats:?}");
-            stats.require_copyable()
-        }
+        [mode, addr] if mode == "inspect" => namespaces::inspect(addr.parse()?),
         [mode, from, to] if mode == "copy" || mode == "verify" => {
             transfer(mode, from.parse()?, to.parse()?, 1)
         }
@@ -935,7 +1129,7 @@ fn run() -> Result<()> {
             }
             transfer(mode, from.parse()?, to.parse()?, workers)
         }
-        _ => Err("usage: kvslate-migrate inspect SOURCE | copy SOURCE TARGET [--workers N] | verify SOURCE TARGET\nEndpoints are IP:PORT. Use KVSLATE_MIGRATE_SOURCE_PASSWORD and KVSLATE_MIGRATE_TARGET_PASSWORD for AUTH.".into()),
+        _ => Err("usage: kvslate-migrate inspect SOURCE | copy SOURCE TARGET [--workers N] | verify SOURCE TARGET\nEndpoints are IP:PORT. Use KVSLATE_MIGRATE_SOURCE_PASSWORD and KVSLATE_MIGRATE_TARGET_PASSWORD for AUTH. Use KVSLATE_MIGRATE_TARGET_OPERATOR_PASSWORD for named destinations.".into()),
     }
 }
 
@@ -945,15 +1139,10 @@ fn transfer(mode: &str, from: SocketAddr, to: SocketAddr, workers: usize) -> Res
     {
         return Err("source and destination must be distinct".into());
     }
-    let mut source = connect(from, "KVSLATE_MIGRATE_SOURCE_PASSWORD")?;
     if mode == "verify" {
-        let mut target = connect(to, "KVSLATE_MIGRATE_TARGET_PASSWORD")?;
-        return verify(&mut source, &mut target);
+        return namespaces::verify_all(from, to);
     }
-    let mut targets = (0..workers)
-        .map(|_| connect(to, "KVSLATE_MIGRATE_TARGET_PASSWORD"))
-        .collect::<Result<Vec<_>>>()?;
-    copy(&mut source, &mut targets).map_err(|error| {
+    namespaces::copy_all(from, to, workers).map_err(|error| {
         format!(
             "{error}. Keep the staging prefix isolated and use a fresh prefix for a clean retry"
         )

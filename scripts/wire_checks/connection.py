@@ -732,15 +732,16 @@ def review_commands():
             assert found == (commands if server == "kvrocks" else ["BGSAVE", "DEBUG", "LASTSAVE", "SHUTDOWN"])
     with tempfile.TemporaryDirectory() as data:
         with daemon(data) as (proc, address), Client(address) as client:
+            unregistered = [name for name in commands if name not in ("BGSAVE", "LASTSAVE", "SHUTDOWN")]
             for proto in (2, 3):
                 assert client.command("HELLO", proto)[0] == (b"*" if proto == 2 else b"%")
-                client.sock.sendall(b"".join(frame(name.lower(), b"\r\n\0\xff") for name in commands))
-                for name in commands:
+                client.sock.sendall(b"".join(frame(name.lower(), b"\r\n\0\xff") for name in unregistered))
+                for name in unregistered:
                     tag, error = client.reply()
                     assert tag == b"-" and error.startswith(f"ERR {name} ".encode()), (name, tag, error)
                     assert b"\x00" not in error and b"\r" not in error and b"\n" not in error
                 missing = (b"$" if proto == 2 else b"_", None)
-                assert client.command("COMMAND", "INFO", *commands) == (b"*", [missing] * len(commands))
+                assert client.command("COMMAND", "INFO", *unregistered) == (b"*", [missing] * len(unregistered))
                 assert client.command("PING") == (b"+", b"PONG")
             assert client.command("WATCH", "review-must-abort") == (b"+", b"OK")
             assert client.command("MULTI") == (b"+", b"OK")
@@ -752,4 +753,4 @@ def review_commands():
             proc.wait()
         with daemon(data) as (_, address), Client(address) as reopened:
             assert reopened.command("GET", "review-must-abort") == (b"$", None)
-    print("connection: all 20 Review decisions checked against both registries and over the wire")
+    print("connection: 17 unregistered Review decisions checked over the wire")

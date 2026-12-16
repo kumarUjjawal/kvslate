@@ -7,8 +7,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from .bloom import OK, QUEUED, WRONG, absent_from_redis, integers, pipeline, reject_import
-from .runner import Client, compare, daemon, fixture_env, reference
+from .bloom import OK, QUEUED, WRONG, absent_from_redis, integers, pipeline
+from .runner import Client, DEFAULT_BINARY, compare, daemon, fixture_env, reference
 
 NAMES = ("SIADD", "SIREM", "SIEXISTS", "SICARD", "SIRANGE", "SIREVRANGE", "SIRANGEBYVALUE", "SIREVRANGEBYVALUE")
 MAX = (1 << 64) - 1
@@ -194,6 +194,24 @@ def check_old_marker(baseline):
             assert client.command("BF.EXISTS", "filter", "item") == (b":", 1)
 
 
+def reject_import(source, target, *, pin=False):
+    endpoints = [f"{host}:{port}" for host, port in (source, target)]
+    result = subprocess.run(
+        [DEFAULT_BINARY.with_name("kvslate-migrate"), "copy", *endpoints],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1, result
+    if pin:
+        # The pinned server overcounts duplicates. Preflight detects the
+        # disagreement between its cardinality and the rows it returns.
+        assert "SIRANGEBYVALUE count differs from live SICARD" in result.stderr, result
+    else:
+        assert "oversize_collections: 1" in result.stdout, result
+        assert "outside the migration contract" in result.stderr, result
+    with Client(target) as client:
+        assert client.command("KEYS", "*") == (b"*", [])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline-binary", type=Path)
@@ -216,8 +234,8 @@ def main():
                 assert actual.command("DEL", "deleted") == (b":", 1)
                 assert actual.command("SET", "copyable", "blocked-by-preflight") == OK
                 assert expected.command("SET", "copyable", "blocked-by-preflight") == OK
-                reject_import(pin, target, "sortedint")
-                reject_import(address, target, "sortedint")
+                reject_import(pin, target, pin=True)
+                reject_import(address, target)
                 process.kill()
                 assert process.wait(timeout=15) == -9
         with daemon(data) as (_, address), Client(address) as client, daemon(destination) as (_, target):
@@ -225,7 +243,7 @@ def main():
             assert client.command("PEXPIRETIME", key) == (b":", deadline)
             assert client.command("SIRANGEBYVALUE", "retired", "-inf", "+inf") == members(44)
             assert client.command("TYPE", "deleted") == (b"+", b"none")
-            reject_import(address, target, "sortedint")
+            reject_import(address, target)
     if args.baseline_binary:
         check_old_marker(args.baseline_binary.resolve())
         print("Sorted integers format marker: coexists with Bloom and rejects a daemon without marker 5")

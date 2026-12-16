@@ -31,7 +31,11 @@ impl Subscription {
 }
 
 pub(crate) enum Action {
-    Publish(Bytes, Vec<Bytes>),
+    Publish {
+        kind: Kind,
+        channel: Bytes,
+        messages: Vec<Bytes>,
+    },
     Channels(Kind, Option<Glob>),
     Count(Kind, Vec<Bytes>),
     Patterns,
@@ -40,7 +44,7 @@ pub(crate) enum Action {
 impl Action {
     pub(crate) fn subcommand(&self) -> Option<&'static str> {
         match self {
-            Self::Publish(..) => None,
+            Self::Publish { .. } => None,
             Self::Channels(Kind::Shard, _) => Some("pubsub|shardchannels"),
             Self::Channels(..) => Some("pubsub|channels"),
             Self::Count(Kind::Shard, _) => Some("pubsub|shardnumsub"),
@@ -57,7 +61,11 @@ fn subscription(kind: Kind, add: bool, names: Vec<Bytes>) -> Result<Command, Rep
 fn publish(args: Vec<Bytes>) -> Result<Command, Reply> {
     let mut args = args.into_iter();
     let channel = args.next().unwrap();
-    Ok(Command::PubSub(Action::Publish(channel, args.collect())))
+    Ok(Command::PubSub(Action::Publish {
+        kind: Kind::Channel,
+        channel,
+        messages: args.collect(),
+    }))
 }
 
 fn pubsub(args: Vec<Bytes>) -> Result<Command, Reply> {

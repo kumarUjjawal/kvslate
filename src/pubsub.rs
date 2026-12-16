@@ -87,6 +87,7 @@ pub(crate) struct Push(Pending);
 enum Pending {
     Ack(Target, Vec<Reply>),
     Messages {
+        kind: Kind,
         targets: Vec<Target>,
         channel: Bytes,
         messages: Vec<Bytes>,
@@ -208,20 +209,25 @@ impl Registry {
             .iter()
             .filter(|(_, client)| client.scope == namespace);
         match action {
-            Action::Publish(channel, messages) => {
+            Action::Publish {
+                kind,
+                channel,
+                messages,
+            } => {
                 if channel.len() > MAX_CHANNEL_BYTES {
                     return channel_limit().into();
                 }
                 let targets: Vec<_> = scoped
                     .flat_map(|(&id, client)| {
                         let channel = &channel;
-                        client
-                            .subscriptions
-                            .iter()
-                            .filter_map(move |((kind, name), matcher)| {
-                                let pattern = match kind {
-                                    Kind::Channel if name == channel => None,
-                                    Kind::Pattern if matcher.as_ref().unwrap().matches(channel) => {
+                        client.subscriptions.iter().filter_map(
+                            move |((subscription, name), matcher)| {
+                                let pattern = match *subscription {
+                                    subscription if subscription == kind && name == channel => None,
+                                    Kind::Pattern
+                                        if kind == Kind::Channel
+                                            && matcher.as_ref().unwrap().matches(channel) =>
+                                    {
                                         Some(name.clone())
                                     }
                                     _ => return None,
@@ -231,13 +237,15 @@ impl Registry {
                                     generation: client.generation.load(Relaxed),
                                     pattern,
                                 })
-                            })
+                            },
+                        )
                     })
                     .collect();
                 let mut effects =
                     Effects::from(Reply::Integer((targets.len() * messages.len()) as i64));
                 if !targets.is_empty() {
                     effects.pushes.push(Push(Pending::Messages {
+                        kind,
                         targets,
                         channel: Bytes::copy_from_slice(&channel),
                         messages: messages
@@ -294,6 +302,7 @@ impl Registry {
             match push {
                 Pending::Ack(target, frames) => self.enqueue(&mut clients, &target, frames),
                 Pending::Messages {
+                    kind,
                     mut targets,
                     channel,
                     messages,
@@ -307,7 +316,11 @@ impl Registry {
                             let mut items = if let Some(pattern) = &target.pattern {
                                 vec![Reply::bulk("pmessage"), Reply::bulk(pattern.clone())]
                             } else {
-                                vec![Reply::bulk("message")]
+                                vec![Reply::bulk(if kind == Kind::Shard {
+                                    "smessage"
+                                } else {
+                                    "message"
+                                })]
                             };
                             items.extend([
                                 Reply::bulk(channel.clone()),

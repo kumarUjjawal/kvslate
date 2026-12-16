@@ -1,5 +1,8 @@
+mod functions;
 mod replies;
 mod runtime;
+#[cfg(test)]
+mod tests;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -9,15 +12,17 @@ use bytes::Bytes;
 use sha1::{Digest, Sha1};
 use tokio::sync::mpsc;
 
-use crate::command::scripting::{Invocation, Nested, Request, nested};
+use crate::command::scripting::{Invocation, Nested, Request, Target, nested};
 use crate::keyspace::{self, Access, Effects, Scope, WorkBudget};
-use crate::resp::Reply;
+use crate::resp::{MAX_FRAME, Reply};
 use crate::storage::{StorageError, Txn};
 
 use runtime::{MAX_SOURCE, Runtime};
 
 const CACHE_ENTRIES: usize = 128;
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COMMANDS: usize = 32;
+const COMMAND_LIMIT: &str = "Kvslate script command limit exceeded";
 
 const RUNNING: u8 = 0;
 const WRITING: u8 = 1;
@@ -26,7 +31,9 @@ const KILLED: u8 = 2;
 #[derive(Default)]
 pub(crate) struct Scripting {
     cache: Mutex<Cache>,
-    active: Mutex<Option<(Access, Arc<Control>)>>,
+    active: Mutex<Option<Running>>,
+    #[cfg(test)]
+    pause_after_call: Mutex<Option<std::path::PathBuf>>,
 }
 
 #[derive(Default)]
@@ -40,6 +47,24 @@ impl Control {
     fn begin_write(&self) -> bool {
         self.0.compare_exchange(RUNNING, WRITING, Relaxed, Relaxed) != Err(KILLED)
     }
+}
+
+struct Running {
+    owner: Access,
+    control: Arc<Control>,
+    function: bool,
+}
+
+enum Program {
+    Script {
+        source: Bytes,
+        read_only: bool,
+    },
+    Function {
+        library: functions::Library,
+        name: Vec<u8>,
+        read_only: bool,
+    },
 }
 
 struct Active<'a>(&'a Scripting);
@@ -150,6 +175,33 @@ fn script_source(source: &[u8]) -> Result<(&[u8], bool), Reply> {
     Ok((&header[(end + 1).min(header.len())..], read_only))
 }
 
+pub(crate) struct Budget {
+    commands: usize,
+    bytes: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            commands: MAX_COMMANDS,
+            bytes: MAX_FRAME,
+        }
+    }
+}
+
+impl Budget {
+    fn charge(&mut self, args: &[Bytes]) -> Result<(), &'static str> {
+        self.commands = self.commands.checked_sub(1).ok_or(COMMAND_LIMIT)?;
+        let bytes = 16 + args.iter().map(|arg| arg.len() + 16).sum::<usize>();
+        let left = self
+            .bytes
+            .checked_sub(bytes)
+            .ok_or("Kvslate script command byte limit exceeded");
+        self.bytes = left.unwrap_or_default();
+        left.map(|_| ())
+    }
+}
+
 struct Evaluator<'a> {
     txn: &'a Txn,
     scope: Scope,
@@ -179,6 +231,10 @@ impl Evaluator<'_> {
                 .await?
                 .into_reply()
             }
+            Err(Reply::Error(message)) if message == crate::command::scripting::UNDECLARED_KEY => {
+                self.txn.reject_cluster_script_key();
+                Reply::Error(message)
+            }
             Ok(Nested::Immediate(reply)) | Err(reply) => reply,
             Ok(Nested::Time) => Reply::Array(vec![
                 Reply::bulk(self.now.div_euclid(1000).to_string()),
@@ -190,15 +246,16 @@ impl Evaluator<'_> {
 }
 
 impl Scripting {
-    pub(crate) fn kill(&self, access: Access) -> Reply {
+    pub(crate) fn kill(&self, access: Access, function: bool) -> Reply {
         let active = self.active.lock().unwrap();
-        let Some((owner, control)) = active.as_ref() else {
+        let Some(running) = active.as_ref() else {
             return not_busy();
         };
-        if *owner != access {
+        if running.owner != access || running.function != function {
             return not_busy();
         }
-        match control
+        match running
+            .control
             .0
             .compare_exchange(RUNNING, KILLED, Relaxed, Relaxed)
         {
@@ -216,10 +273,15 @@ impl Scripting {
         access: Access,
         request: Request,
         now: i64,
+        budget: &mut Budget,
     ) -> Result<Effects, StorageError> {
         let tenant = access.namespace;
         let reply = match request {
-            Request::Eval(invocation) => self.eval(txn, scope, access, invocation, now).await?,
+            Request::Invoke(invocation) => {
+                self.invoke(txn, scope, access, invocation, now, budget)
+                    .await?
+            }
+            Request::Function(request) => functions::evaluate(txn, tenant, request).await?,
             Request::Load(source) => match script_source(&source) {
                 Ok((body, _)) => {
                     match Runtime::new(Arc::default())
@@ -251,51 +313,86 @@ impl Scripting {
                 self.cache.lock().unwrap().flush(tenant);
                 Reply::Simple("OK")
             }
-            Request::Kill => not_busy(),
+            Request::Kill { .. } => not_busy(),
         };
         Ok(reply.into())
     }
 
-    async fn eval(
+    async fn invoke(
         &self,
         txn: &Txn,
         scope: Scope,
         access: Access,
         invocation: Invocation,
         now: i64,
+        budget: &mut Budget,
     ) -> Result<Reply, StorageError> {
-        let source = if invocation.digest {
-            let Some(source) = self
-                .cache
-                .lock()
-                .unwrap()
-                .lookup(access.namespace, &invocation.script)
-            else {
-                return Ok(Reply::error(
-                    "NOSCRIPT No matching script. Please use EVAL.",
-                ));
-            };
-            source
-        } else {
-            invocation.script
-        };
-        let (_, header_read_only) = match script_source(&source) {
-            Ok(script) => script,
-            Err(reply) => return Ok(reply),
-        };
         let Invocation {
             keys,
             args,
             read_only,
-            ..
+            target,
         } = invocation;
-        let read_only = read_only || header_read_only;
+        let to_cache = if let Target::Script(source) = &target {
+            Some(source.clone())
+        } else {
+            None
+        };
+        let program = match target {
+            Target::Function(name) => {
+                let Some((library, metadata)) =
+                    functions::lookup(txn, access.namespace, &name).await?
+                else {
+                    return Ok(Reply::error("ERR Function not found"));
+                };
+                if read_only && !metadata.no_writes {
+                    return Ok(Reply::error(
+                        "ERR Can not execute a script with write flag using *_ro command.",
+                    ));
+                }
+                Program::Function {
+                    library,
+                    name: name.to_ascii_lowercase(),
+                    read_only: read_only || metadata.no_writes,
+                }
+            }
+            target => {
+                let source = match target {
+                    Target::Script(source) => source,
+                    Target::Digest(sha) => {
+                        let Some(source) =
+                            self.cache.lock().unwrap().lookup(access.namespace, &sha)
+                        else {
+                            return Ok(Reply::error(
+                                "NOSCRIPT No matching script. Please use EVAL.",
+                            ));
+                        };
+                        source
+                    }
+                    Target::Function(_) => unreachable!(),
+                };
+                let (_, header_read_only) = match script_source(&source) {
+                    Ok(script) => script,
+                    Err(reply) => return Ok(reply),
+                };
+                Program::Script {
+                    source,
+                    read_only: read_only || header_read_only,
+                }
+            }
+        };
+        let read_only = match &program {
+            Program::Script { read_only, .. } | Program::Function { read_only, .. } => *read_only,
+        };
         let control = Arc::new(Control::default());
-        *self.active.lock().unwrap() = Some((access, control.clone()));
-        let _active = Active(self);
+        *self.active.lock().unwrap() = Some(Running {
+            owner: access,
+            control: control.clone(),
+            function: matches!(program, Program::Function { .. }),
+        });
+        let active = Active(self);
         let (send, mut requests) = mpsc::channel(1);
         let inner_control = control.clone();
-        let lua_source = source.clone();
         let lua_keys = keys.clone();
         // The blocking worker owns the VM. It can only request evaluation from
         // this transaction and cannot hold an engine or storage handle.
@@ -304,18 +401,30 @@ impl Scripting {
                 Ok(vm) => vm,
                 Err(err) => return (false, lua_error(&err)),
             };
-            let (body, _) = script_source(&lua_source).expect("source checked before spawning");
-            let function = match vm.compile("@user_script", body) {
-                Ok(function) => function,
-                Err(err) => return (false, compile_error(&err)),
-            };
-            let result = (|| {
-                vm.lua.globals().raw_set("KEYS", vm.arguments(&lua_keys)?)?;
-                vm.lua.globals().raw_set("ARGV", vm.arguments(&args)?)?;
-                vm.install_bridge(send)?;
-                vm.run(function, ())
-            })();
-            (true, result.unwrap_or_else(|err| lua_error(&err)))
+            match program {
+                Program::Script { source, .. } => {
+                    let (body, _) = script_source(&source).expect("source checked before spawning");
+                    let function = match vm.compile("@user_script", body) {
+                        Ok(function) => function,
+                        Err(err) => return (false, compile_error(&err)),
+                    };
+                    let result = (|| {
+                        vm.lua.globals().raw_set("KEYS", vm.arguments(&lua_keys)?)?;
+                        vm.lua.globals().raw_set("ARGV", vm.arguments(&args)?)?;
+                        vm.install_bridge(send)?;
+                        vm.run(function, ())
+                    })();
+                    (true, result.unwrap_or_else(|err| lua_error(&err)))
+                }
+                Program::Function { library, name, .. } => {
+                    let result = (|| {
+                        let callback = functions::callback(&vm, &library, &name)?;
+                        vm.install_bridge(send)?;
+                        vm.run(callback, (vm.arguments(&lua_keys)?, vm.arguments(&args)?))
+                    })();
+                    (false, result.unwrap_or_else(|err| lua_error(&err)))
+                }
+            }
         });
         let evaluator = Evaluator {
             txn,
@@ -324,7 +433,12 @@ impl Scripting {
             control: &control,
         };
         while let Some(runtime::Call { args, reply }) = requests.recv().await {
-            let response = evaluator.call(args, &keys, read_only).await?;
+            let response = match budget.charge(&args) {
+                Ok(()) => Ok(evaluator.call(args, &keys, read_only).await?),
+                Err(limit) => Err(limit),
+            };
+            #[cfg(test)]
+            self.test_pause_after_call().await;
             let _ = reply.send(response);
         }
         let (compiled, result) = match worker.await {
@@ -334,7 +448,8 @@ impl Scripting {
                 return Ok(Reply::error("ERR Kvslate script worker stopped"));
             }
         };
-        if compiled && !invocation.digest {
+        drop(active);
+        if compiled && let Some(source) = to_cache {
             self.cache
                 .lock()
                 .unwrap()

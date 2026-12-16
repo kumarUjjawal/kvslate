@@ -184,6 +184,12 @@ use bytes::Bytes;
 
 use crate::resp::Reply;
 
+pub(crate) struct ClientCounts {
+    pub(crate) connected: usize,
+    pub(crate) monitors: usize,
+    pub(crate) pubsub_slow_disconnects: u64,
+}
+
 pub(crate) struct Traffic {
     started: Instant,
     port: u16,
@@ -210,26 +216,29 @@ impl Traffic {
     pub(crate) fn info(
         &self,
         sections: &[Bytes],
-        connected: usize,
-        max_clients: usize,
-        monitors: usize,
-        pubsub_slow_disconnects: u64,
+        clients: ClientCounts,
+        replication: Option<&str>,
+        cluster_enabled: bool,
+        persistence: crate::admin::Persistence,
     ) -> Reply {
-        let includes = |section: &[u8]| {
-            sections.is_empty()
-                || sections.iter().any(|item| {
-                    [section, b"default", b"all", b"everything"]
-                        .iter()
-                        .any(|selector| item.eq_ignore_ascii_case(selector))
-                })
-        };
+        let ClientCounts {
+            connected,
+            monitors,
+            pubsub_slow_disconnects,
+        } = clients;
+        let includes = |section: &[u8]| info_includes(sections, section);
         let mut text = String::new();
         if includes(b"server") {
             let uptime = self.started.elapsed().as_secs();
             let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_micros();
+            let mode = if cluster_enabled {
+                "cluster"
+            } else {
+                "standalone"
+            };
             let _ = write!(
                 text,
-                "# Server\r\nkvslate_version:{}\r\nredis_mode:standalone\r\n\
+                "# Server\r\nkvslate_version:{}\r\nredis_mode:{mode}\r\n\
                  arch_bits:{}\r\nprocess_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\n\
                  uptime_in_seconds:{}\r\nuptime_in_days:{}\r\n\r\n",
                 env!("CARGO_PKG_VERSION"),
@@ -242,6 +251,7 @@ impl Traffic {
             );
         }
         if includes(b"clients") {
+            let max_clients = crate::server::MAX_CONNECTIONS;
             let _ = write!(
                 text,
                 "# Clients\r\nconnected_clients:{connected}\r\nmaxclients:{max_clients}\r\nmonitor_clients:{monitors}\r\n\r\n",
@@ -260,8 +270,32 @@ impl Traffic {
                 self.output_bytes.load(Relaxed),
             );
         }
+        if includes(b"persistence") {
+            let _ = write!(
+                text,
+                "# Persistence\r\nrdb_last_save_time:{}\r\nrdb_bgsave_in_progress:{}\r\nrdb_last_bgsave_status:{}\r\n\r\n",
+                persistence.last_save,
+                u8::from(persistence.running),
+                if persistence.ok { "ok" } else { "err" },
+            );
+        }
+        if let Some(replication) = replication {
+            text.push_str(replication);
+        }
+        if cluster_enabled && includes(b"cluster") {
+            text.push_str("# Cluster\r\ncluster_enabled:1\r\n\r\n");
+        }
         Reply::Text(text.into())
     }
+}
+
+pub(crate) fn info_includes(sections: &[Bytes], section: &[u8]) -> bool {
+    sections.is_empty()
+        || sections.iter().any(|item| {
+            [section, b"default", b"all", b"everything"]
+                .iter()
+                .any(|selector| item.eq_ignore_ascii_case(selector))
+        })
 }
 
 use crate::command::connection::Inspection;

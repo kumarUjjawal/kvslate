@@ -21,10 +21,11 @@ uuid = { version = "1", features = ["v4"] }
 slatedb = { version = "=0.18.1", default-features = false, features = ["aws", "moka"] }
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+memchr = "2"
 mlua = { version = "=0.11.6", features = ["lua51", "vendored"] }
 sha1 = "=0.10.6"
 

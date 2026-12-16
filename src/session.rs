@@ -12,11 +12,11 @@ use crate::command::connection::{self, ClientCommand, ConnectionCommand, KillFil
 use crate::command::keys::{KeyCommand, NamespaceCommand, database};
 use crate::command::scans::ScanCommand;
 use crate::command::{self, Command};
-use crate::engine::{Engine, Job};
+use crate::engine::{ClientWrite, Engine, Job, WritePosition};
 use crate::keyspace::Access;
 use crate::pubsub::{Inbox, Registry};
 use crate::resp::{MAX_FRAME, Protocol, Reply};
-use crate::telemetry::{Diagnostics, Traffic};
+use crate::telemetry::{ClientCounts, Diagnostics, Traffic};
 use crate::transaction::{Batch, Queued, WatchedKey};
 
 const MAX_QUEUED: usize = 128;
@@ -220,6 +220,9 @@ struct Transaction {
     bytes: usize,
     dirty: bool,
     writes: bool,
+    slot: Option<u16>,
+    slot_writes: bool,
+    cross_slot: bool,
 }
 
 impl Transaction {
@@ -251,6 +254,9 @@ pub(crate) struct Session {
     password: Option<Bytes>,
     transaction: Option<Transaction>,
     watched: Vec<WatchedKey>,
+    write_position: Option<WritePosition>,
+    cluster_readonly: bool,
+    cluster_route: Option<crate::engine::ClusterRoute>,
 }
 
 impl Session {
@@ -298,6 +304,9 @@ impl Session {
                 close_after_reply: false,
                 transaction: None,
                 watched: Vec::new(),
+                write_position: None,
+                cluster_readonly: false,
+                cluster_route: None,
             },
             killed,
             inbox,
@@ -322,6 +331,124 @@ impl Session {
         self.transaction.is_none() && command::may_block(name)
     }
 
+    pub(crate) fn replication_ip(&self) -> Option<std::net::IpAddr> {
+        if !self.is_operator() || self.transaction.is_some() || self.pubsub.subscribed(self.id) {
+            return None;
+        }
+        self.connections
+            .clients
+            .lock()
+            .unwrap()
+            .get(&self.id)
+            .map(|entry| entry.address.ip())
+    }
+
+    fn client_write(&self, writes: bool) -> ClientWrite {
+        ClientWrite {
+            writes,
+            position: self.write_position.clone(),
+            cluster_route: self.cluster_route,
+        }
+    }
+
+    async fn replication_command(
+        &mut self,
+        request: Result<command::replication::Request, Reply>,
+        engine: &Engine,
+        size: usize,
+    ) -> Option<Reply> {
+        use crate::replication::Job as ReplicationJob;
+        use command::replication::Request::*;
+        let replication = engine.replication.as_ref().unwrap();
+        if matches!(request, Ok(Capability)) {
+            return Some(Reply::Simple(crate::replication::CAPABILITY));
+        }
+        if self.user.is_none() {
+            return Some(Reply::error("NOAUTH Authentication required."));
+        }
+        if self.protocol == Protocol::Resp2 && self.pubsub.subscribed(self.id) {
+            return Some(Reply::error(
+                "ERR replication command is unavailable while subscribed",
+            ));
+        }
+        if let Some(transaction) = &mut self.transaction {
+            if matches!(request, Ok(Wait { .. })) {
+                return Some(transaction.queue(Queued::Immediate(Reply::Integer(0)), size));
+            }
+            transaction.dirty = true;
+            return Some(Reply::error(
+                "ERR replication control is unavailable inside MULTI",
+            ));
+        }
+        let reply = match request {
+            Err(reply) => reply,
+            Ok(Role) => replication.role().await,
+            Ok(Wait {
+                replicas,
+                timeout_ms,
+            }) => {
+                let position = self
+                    .write_position
+                    .as_ref()
+                    .and_then(|p| *p.lock().unwrap());
+                replication.wait(position, replicas, timeout_ms).await
+            }
+            Ok(UnsupportedSync) => {
+                Reply::error("ERR PSYNC requires the Kvslate replication v1 protocol")
+            }
+            Ok(_) if !self.is_operator() => operator_required(),
+            Ok(Identity(binding)) => {
+                let matches_shard = match (&engine.cluster, binding) {
+                    (None, None) => true,
+                    (Some(cluster), Some(binding)) => cluster.accepts_replica(&binding),
+                    _ => false,
+                };
+                if replication.source() && matches_shard {
+                    Reply::ScriptStatus(replication.id().to_string().into())
+                } else if engine.cluster.is_none() && matches_shard {
+                    Reply::error("ERR this replica cannot serve PSYNC")
+                } else {
+                    Reply::error("ERR replication source or shard identity unavailable")
+                }
+            }
+            Ok(Replconf) => Reply::Simple("OK"),
+            Ok(Fence(candidate)) => {
+                engine
+                    .execute(Job::Replication(ReplicationJob::Fence(candidate)), size)
+                    .await?
+            }
+            Ok(Promote) => {
+                engine
+                    .execute(Job::Replication(ReplicationJob::Promote), size)
+                    .await?
+            }
+            Ok(Follow(endpoint)) if replication.following(&endpoint) => Reply::Simple("OK"),
+            Ok(Follow(endpoint)) => {
+                let binding = match &engine.cluster {
+                    Some(cluster) => match cluster.follow_binding(&endpoint) {
+                        Some(binding) => Some(binding),
+                        None => {
+                            return Some(Reply::error(
+                                "ERR REPLICAOF must name the topology primary of this replica",
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                match replication.probe(&endpoint, binding.as_ref()).await {
+                    Ok(id) => {
+                        engine
+                            .execute(Job::Replication(ReplicationJob::Follow(endpoint, id)), size)
+                            .await?
+                    }
+                    Err(error) => Reply::error(format!("ERR {error}")),
+                }
+            }
+            Ok(Capability) => unreachable!(),
+        };
+        Some(reply)
+    }
+
     pub(crate) fn traffic(&self) -> &Traffic {
         &self.connections.traffic
     }
@@ -344,7 +471,7 @@ impl Session {
             Some(User::Namespace(access)) => access,
             _ => Access {
                 namespace: self.selected_db,
-                revision: None,
+                ..Access::default()
             },
         }
     }
@@ -379,15 +506,109 @@ impl Session {
         size: usize,
         engine: &Engine,
     ) -> Option<(Reply, bool)> {
+        self.cluster_route = None;
         self.traffic().commands.fetch_add(1, Relaxed);
         self.suppress_reply = !matches!(self.reply_mode, ReplyMode::On);
         if matches!(self.reply_mode, ReplyMode::Skip) {
             self.reply_mode = ReplyMode::On;
         }
         let (name, writes) = connection::metadata(&args[0]);
-        self.properties.command = name;
+        use connection::RegistryMode;
+        let registry_mode = if engine.cluster.is_some() {
+            RegistryMode::Cluster {
+                replication: engine.replication.is_some(),
+            }
+        } else if engine.replication.is_some() {
+            RegistryMode::Replication
+        } else {
+            RegistryMode::Standalone
+        };
+        self.properties.command = match registry_mode {
+            RegistryMode::Cluster { replication } => command::cluster::metadata(&args[0])
+                .or_else(|| {
+                    replication
+                        .then(|| command::replication::metadata(&args[0]))
+                        .flatten()
+                })
+                .unwrap_or(name),
+            RegistryMode::Replication => command::replication::metadata(&args[0]).unwrap_or(name),
+            RegistryMode::Standalone => name,
+        };
         self.publish_client();
-        let cmd = match command::parse_request(args) {
+        if engine.capture_enabled && args[0].eq_ignore_ascii_case(b"kvslate.changes") {
+            if !self.is_operator() {
+                return Some((operator_required(), false));
+            }
+            if let Some(transaction) = &mut self.transaction {
+                transaction.dirty = true;
+                return Some((
+                    Reply::error("ERR change diagnostics outside MULTI only"),
+                    false,
+                ));
+            }
+            let reply = match crate::changes::Request::parse(&args[1..]) {
+                Ok(request) => engine.execute(Job::Changes(request), size).await?,
+                Err(reply) => reply,
+            };
+            return Some((reply, false));
+        }
+        if engine.replication.is_some() {
+            if let Some(request) = command::replication::parse(&args) {
+                let reply = self.replication_command(request, engine, size).await?;
+                return Some((reply, false));
+            }
+            self.write_position.get_or_insert_with(Default::default);
+        }
+        if matches!(name, "shutdown" | "bgsave" | "lastsave") {
+            if self.user.is_none() {
+                return Some((Reply::error("NOAUTH Authentication required."), false));
+            }
+            if !self.is_operator() {
+                if let Some(transaction) = &mut self.transaction {
+                    transaction.dirty = true;
+                }
+                return Some((operator_required(), false));
+            }
+            if name == "shutdown"
+                && let Some(transaction) = &mut self.transaction
+            {
+                transaction.dirty = true;
+                return Some((
+                    Reply::error("ERR Command not allowed inside a transaction"),
+                    false,
+                ));
+            }
+        }
+        let cluster_args = engine.cluster.as_ref().map(|_| args.clone());
+        if engine.cluster.is_some() {
+            if let Some(request) = command::cluster::parse(&args) {
+                let reply = self.cluster_command(request, size, engine).await?;
+                return Some((reply, false));
+            }
+            if let Some(reply) = command::cluster::disabled_in_cluster(&args[0]) {
+                if let Some(transaction) = &mut self.transaction {
+                    transaction.dirty = true;
+                }
+                return Some((reply, false));
+            }
+        }
+        if let Some(name) = command::search::ddl(&args[0])
+            && let Some(transaction) = &mut self.transaction
+        {
+            transaction.dirty = true;
+            return Some((
+                Reply::error(format!("ERR {name} inside MULTI is not allowed")),
+                false,
+            ));
+        }
+        let parsed = if let Some(args) = &cluster_args
+            && let Some(parsed) = command::cluster::shard_publish(args)
+        {
+            parsed.map_err(|reply| (reply, false))
+        } else {
+            command::parse_request(args)
+        };
+        let cmd = match parsed {
             Ok(cmd) => cmd,
             Err((reply, queueable)) => {
                 if let Some(transaction) = &mut self.transaction {
@@ -419,6 +640,74 @@ impl Session {
             ));
         }
         let access = self.access();
+        let effective_writes = match &cmd {
+            Script(command::scripting::Request::Function(function)) => !matches!(
+                function,
+                command::scripting::Function::List { .. }
+                    | command::scripting::Function::Dump
+                    | command::scripting::Function::Stats
+            ),
+            Script(command::scripting::Request::Invoke(invocation)) => !invocation.read_only,
+            Script(_) => false,
+            Data(command::DataCommand::Key(KeyCommand::Namespace { request, .. })) => {
+                matches!(
+                    request,
+                    NamespaceCommand::Delete(_) | NamespaceCommand::Write { .. }
+                )
+            }
+            _ => writes,
+        };
+        let writes = if engine.replication.is_some() || engine.cluster.is_some() {
+            effective_writes
+        } else {
+            writes
+        };
+        if let Some((cluster, args)) = engine.cluster.as_ref().zip(cluster_args.as_ref()) {
+            let slot = command::cluster::slot_for(&cmd, args);
+            let result = slot.and_then(|slot| {
+                cluster
+                    .route(
+                        slot,
+                        writes || slot.is_some() && matches!(cmd, PubSub(_) | Subscription(_)),
+                        self.cluster_readonly,
+                        engine.replication.as_deref(),
+                    )
+                    .map(|()| slot)
+            });
+            match result {
+                Ok(Some(slot)) => {
+                    let slot_writes = writes || matches!(cmd, PubSub(_) | Subscription(_));
+                    self.cluster_route = Some(crate::engine::ClusterRoute {
+                        slot,
+                        writes: slot_writes,
+                        readonly: self.cluster_readonly,
+                    });
+                    if let Some(transaction) = &mut self.transaction {
+                        transaction.cross_slot |=
+                            transaction.slot.is_some_and(|current| current != slot);
+                        transaction.slot = Some(slot);
+                        transaction.slot_writes |= slot_writes;
+                    }
+                }
+                Ok(None) => {}
+                Err(reply) => {
+                    if let Some(transaction) = &mut self.transaction {
+                        transaction.dirty = true;
+                    }
+                    return Some((reply, false));
+                }
+            }
+        }
+
+        if writes
+            && let Some(replication) = &engine.replication
+            && !replication.writable()
+        {
+            if let Some(transaction) = &mut self.transaction {
+                transaction.dirty = true;
+            }
+            return Some((replication.readonly(), false));
+        }
         let cmd = match cmd {
             Data(command::DataCommand::Key(KeyCommand::Namespace { request, .. })) => {
                 if !matches!(request, NamespaceCommand::Current) && !self.is_operator() {
@@ -462,6 +751,8 @@ impl Session {
                 let watched = std::mem::take(&mut self.watched);
                 if transaction.dirty {
                     Reply::error("EXECABORT Transaction discarded because of previous errors.")
+                } else if transaction.cross_slot {
+                    crate::cluster::cross_slot()
                 } else {
                     let (selected, mut selection) = if transaction
                         .commands
@@ -473,8 +764,13 @@ impl Session {
                     } else {
                         (None, None)
                     };
+                    self.cluster_route = transaction.slot.map(|slot| crate::engine::ClusterRoute {
+                        slot,
+                        writes: transaction.writes || transaction.slot_writes,
+                        readonly: self.cluster_readonly,
+                    });
                     let reply = engine
-                        .execute_in(
+                        .execute_client(
                             Job::Exec(Batch {
                                 commands: transaction.commands,
                                 watched,
@@ -482,6 +778,7 @@ impl Session {
                             }),
                             transaction.bytes.max(size),
                             access,
+                            self.client_write(transaction.writes),
                         )
                         .await?;
                     if let Some(selection) = &mut selection
@@ -521,10 +818,15 @@ impl Session {
                             ));
                         }
                         Connection(Time) => Queued::Time,
-                        Connection(Registry(query)) => Queued::Command(query),
+                        Connection(Admin(crate::admin::Command::BgSave)) => Queued::BgSave,
+                        Connection(Admin(crate::admin::Command::LastSave)) => Queued::LastSave,
+                        Connection(Registry(query)) => Queued::Command(query, registry_mode),
                         Scan(ScanCommand::Scan(scan)) if scan.supports_exec() => Queued::Scan(scan),
                         Connection(Ping(message)) => Queued::Immediate(ping(message)),
                         Connection(Echo(value)) => Queued::Immediate(Reply::bulk(value)),
+                        Connection(Select(db)) if engine.cluster.is_some() => {
+                            Queued::Immediate(cluster_select(&db))
+                        }
                         Connection(Select(db)) => match database(&db) {
                             Ok(index) if access.revision.is_none() => Queued::Select(index),
                             Ok(0) => Queued::Immediate(Reply::Simple("OK")),
@@ -566,14 +868,29 @@ impl Session {
                     ]),
                     Connection(Ping(message)) => ping(message),
                     Connection(Time) => connection::time(),
-                    Connection(Info(sections)) => self.traffic().info(
-                        &sections,
-                        self.connections.clients.lock().unwrap().len(),
-                        crate::server::MAX_CONNECTIONS,
-                        self.diagnostics().monitor_count(),
-                        self.pubsub.slow_disconnects.load(Relaxed),
-                    ),
+                    Connection(Admin(command)) => engine.execute(Job::Admin(command), size).await?,
+                    Connection(Info(sections)) => {
+                        let replication = if let Some(replication) = &engine.replication
+                            && crate::telemetry::info_includes(&sections, b"replication")
+                        {
+                            Some(replication.info().await)
+                        } else {
+                            None
+                        };
+                        self.traffic().info(
+                            &sections,
+                            ClientCounts {
+                                connected: self.connections.clients.lock().unwrap().len(),
+                                monitors: self.diagnostics().monitor_count(),
+                                pubsub_slow_disconnects: self.pubsub.slow_disconnects.load(Relaxed),
+                            },
+                            replication.as_deref(),
+                            engine.cluster.is_some(),
+                            engine.admin.persistence(),
+                        )
+                    }
                     Connection(Echo(value)) => Reply::bulk(value),
+                    Connection(Select(db)) if engine.cluster.is_some() => cluster_select(&db),
                     Connection(Select(db)) => self.select(&db),
                     Connection(Client(ClientCommand::Unblock { client, as_error })) => {
                         if self.is_operator() {
@@ -583,10 +900,10 @@ impl Session {
                         }
                     }
                     Connection(Client(command)) => self.client(command),
-                    Connection(Registry(query)) => query.reply(),
+                    Connection(Registry(query)) => query.reply(registry_mode),
                     Data(command::DataCommand::Blocking(command)) if command.may_park() => {
                         engine
-                            .execute_in(
+                            .execute_client(
                                 Job::Wait {
                                     client: self.id,
                                     command,
@@ -595,22 +912,46 @@ impl Session {
                                 },
                                 size,
                                 access,
+                                self.client_write(writes),
                             )
                             .await?
                     }
-                    Data(command) => engine.execute_in(command, size, access).await?,
-                    PubSub(action) => engine.execute_in(Job::PubSub(action), size, access).await?,
-                    Script(command::scripting::Request::Kill) => {
-                        engine.scripting.kill(crate::pubsub::scope(access))
+                    Data(command) => {
+                        engine
+                            .execute_client(command, size, access, self.client_write(writes))
+                            .await?
                     }
+                    PubSub(action) => {
+                        engine
+                            .execute_client(
+                                Job::PubSub(action),
+                                size,
+                                access,
+                                self.client_write(false),
+                            )
+                            .await?
+                    }
+                    Script(command::scripting::Request::Kill { function }) => engine
+                        .scripting
+                        .kill(crate::pubsub::scope(access), function),
                     Script(request) => {
                         engine
-                            .execute_in(Job::Script(request), size, access)
+                            .execute_client(
+                                Job::Script(request),
+                                size,
+                                access,
+                                self.client_write(writes),
+                            )
                             .await?
                     }
                     Subscription(command) => {
                         engine
-                            .execute_in(Job::Subscription(self.id, command), size, access)
+                            .execute_client(
+                                Job::Subscription(self.id, command),
+                                size,
+                                access,
+                                self.client_write(false),
+                            )
                             .await?
                     }
                     Scan(ScanCommand::Scan(scan)) => {
@@ -623,12 +964,91 @@ impl Session {
                         self.watched.clear();
                         Reply::Simple("OK")
                     }
-                    Connection(Multi | Exec | Discard | Watch(_) | Quit | Reset) => unreachable!(),
+                    Replication(_)
+                    | Connection(Multi | Exec | Discard | Watch(_) | Quit | Reset) => {
+                        unreachable!()
+                    }
                 },
             },
         };
         self.publish_client();
         Some((reply, self.close_after_reply))
+    }
+
+    async fn cluster_command(
+        &mut self,
+        request: Result<command::cluster::CommandMode, Reply>,
+        size: usize,
+        engine: &Engine,
+    ) -> Option<Reply> {
+        use command::cluster::CommandMode;
+        if self.user.is_none() {
+            return Some(Reply::error("NOAUTH Authentication required."));
+        }
+        if self.protocol == Protocol::Resp2 && self.pubsub.subscribed(self.id) {
+            return Some(Reply::error(
+                "ERR cluster control is unavailable in RESP2 subscribed mode",
+            ));
+        }
+        if let Some(transaction) = &mut self.transaction {
+            transaction.dirty = true;
+            return Some(Reply::error(
+                "ERR cluster control is unavailable inside MULTI",
+            ));
+        }
+        match request {
+            Ok(CommandMode::Inspect(request)) => engine.execute(Job::Cluster(request), size).await,
+            Ok(CommandMode::Manage(request)) if self.is_operator() => {
+                engine.execute(Job::Cluster(request), size).await
+            }
+            Ok(CommandMode::Import {
+                slot,
+                source,
+                prepare_only,
+            }) if self.is_operator() => {
+                engine
+                    .cluster
+                    .as_ref()?
+                    .import(engine, slot, source, prepare_only)
+                    .await
+            }
+            Ok(CommandMode::LiveRead(request)) if self.is_operator() => {
+                Some(engine.cluster.as_ref()?.live_read(request).await)
+            }
+            Ok(CommandMode::LiveImport {
+                slot,
+                source,
+                prepare_only,
+                abort,
+            }) if self.is_operator() => {
+                engine
+                    .cluster
+                    .as_ref()?
+                    .live_import(engine, slot, source, prepare_only, abort)
+                    .await
+            }
+            Ok(CommandMode::Release { slot, id }) if self.is_operator() => {
+                engine
+                    .cluster
+                    .as_ref()?
+                    .release(engine, slot, id, size)
+                    .await
+            }
+            Ok(
+                CommandMode::Manage(_)
+                | CommandMode::Import { .. }
+                | CommandMode::Release { .. }
+                | CommandMode::LiveRead(_)
+                | CommandMode::LiveImport { .. },
+            ) => Some(operator_required()),
+            Ok(CommandMode::Connection(readonly)) => {
+                if let Some(readonly) = readonly {
+                    self.cluster_readonly = readonly;
+                }
+                Some(Reply::Simple("OK"))
+            }
+            Err(reply) => Some(reply),
+        }
     }
 
     fn select(&mut self, db: &[u8]) -> Reply {
@@ -662,6 +1082,8 @@ impl Session {
     }
 
     fn reset(&mut self) -> Reply {
+        self.write_position = None;
+        self.cluster_readonly = false;
         self.pubsub.clear(self.id);
         self.protocol = Protocol::default();
         self.selected_db = 0;
@@ -706,7 +1128,12 @@ impl Session {
         let owned = keys.iter().map(|key| Bytes::copy_from_slice(key)).collect();
         let (send, receive) = tokio::sync::oneshot::channel();
         let reply = engine
-            .execute_in(Job::Watch(owned, send), size, access)
+            .execute_client(
+                Job::Watch(owned, send),
+                size,
+                access,
+                self.client_write(false),
+            )
             .await?;
         if reply == Reply::Simple("OK") {
             self.watched.extend(receive.await.ok()?);
@@ -813,6 +1240,15 @@ impl Session {
             self.properties.name = value;
         }
         self.protocol = negotiated;
+        let role = if engine
+            .replication
+            .as_ref()
+            .is_some_and(|repl| !repl.source())
+        {
+            "replica"
+        } else {
+            "master"
+        };
         Reply::Map(vec![
             (Reply::bulk("server"), Reply::bulk("kvslate")),
             (
@@ -824,8 +1260,15 @@ impl Session {
                 Reply::Integer(if negotiated == Protocol::Resp3 { 3 } else { 2 }),
             ),
             (Reply::bulk("id"), Reply::Integer(self.id)),
-            (Reply::bulk("mode"), Reply::bulk("standalone")),
-            (Reply::bulk("role"), Reply::bulk("master")),
+            (
+                Reply::bulk("mode"),
+                Reply::bulk(if engine.cluster.is_some() {
+                    "cluster"
+                } else {
+                    "standalone"
+                }),
+            ),
+            (Reply::bulk("role"), Reply::bulk(role)),
             (Reply::bulk("modules"), Reply::Array(vec![])),
         ])
     }
@@ -921,6 +1364,14 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.pubsub.detach(self.id);
         self.connections.clients.lock().unwrap().remove(&self.id);
+    }
+}
+
+fn cluster_select(db: &[u8]) -> Reply {
+    match command::integer(db) {
+        Ok(0) => Reply::Simple("OK"),
+        Ok(_) => Reply::error("ERR SELECT is not allowed in cluster mode"),
+        Err(reply) => reply,
     }
 }
 

@@ -10,6 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
+use crate::admin::Stop;
 use crate::engine::{Engine, WORK_BUDGET};
 use crate::pubsub::{Delivery, Inbox, QUEUE_ENTRIES};
 use crate::resp::{Decoder, MAX_FRAME, MAX_REPLY, Protocol, Reply};
@@ -20,6 +21,103 @@ use crate::telemetry::MonitorEvent;
 pub(crate) const MAX_CONNECTIONS: usize = 64;
 const WRITE_BUDGET: Duration = Duration::from_secs(2);
 pub const MAX_POINT_READ_SLOTS: usize = 8;
+pub use crate::cluster::Cluster;
+pub use crate::replication::Replication;
+
+pub async fn configure_cluster(
+    db: &Arc<Db>,
+    enabled: bool,
+) -> Result<Option<Arc<Cluster>>, Box<dyn std::error::Error + Send + Sync>> {
+    Cluster::open(db, enabled).await
+}
+
+pub async fn configure_replication(
+    db: Arc<Db>,
+    capture: bool,
+    password: Option<&Bytes>,
+    tls: bool,
+) -> Result<Option<Arc<Replication>>, Box<dyn std::error::Error + Send + Sync>> {
+    use tokio_rustls::rustls::{
+        ClientConfig, RootCertStore,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, pem::PemObject},
+    };
+    let enabled = match std::env::var("KVSLATE_REPLICATION").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => return Err("KVSLATE_REPLICATION must be 0 or 1".into()),
+    };
+    if !enabled {
+        return Replication::open(db, false, None, None).await;
+    }
+    if !tls || !capture || password.is_none_or(Bytes::is_empty) {
+        return Err("replication requires change capture and password-authenticated TLS".into());
+    }
+    let operator = std::env::var("KVSLATE_OPERATOR_PASSWORD")
+        .ok()
+        .filter(|secret| {
+            !secret.is_empty()
+                && password.is_none_or(|password| password.as_ref() != secret.as_bytes())
+        })
+        .map(Bytes::from)
+        .ok_or("replication requires a distinct KVSLATE_OPERATOR_PASSWORD")?;
+    if operator.len() > 1024 {
+        return Err("replication operator password exceeds the size limit".into());
+    }
+    let ca = std::env::var_os("KVSLATE_REPLICATION_CA")
+        .ok_or("replication requires KVSLATE_REPLICATION_CA")?;
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(ca)? {
+        roots.add(cert?)?;
+    }
+    if roots.is_empty() {
+        return Err("replication CA file contains no certificates".into());
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Replication::open(
+        db,
+        true,
+        Some(tokio_rustls::TlsConnector::from(Arc::new(config))),
+        Some(operator),
+    )
+    .await
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct CaptureMode {
+    pub(crate) enabled: bool,
+    pub(crate) initialized: bool,
+}
+
+pub async fn configure_capture(
+    db: &Db,
+    enabled: bool,
+) -> Result<CaptureMode, Box<dyn std::error::Error + Send + Sync>> {
+    let txn = storage::Txn::begin(db)?;
+    let initialized = txn.configure_capture(enabled).await?;
+    let snapshot = txn.snapshot_seq();
+    let committed = txn.commit().await?;
+    if committed > snapshot {
+        tokio::time::timeout(WORK_BUDGET, db.flush()).await??;
+        crate::wait_durable(db.subscribe(), committed, WORK_BUDGET).await?;
+    }
+    Ok(CaptureMode {
+        enabled,
+        initialized,
+    })
+}
+
+#[derive(Clone, Default)]
+pub struct EngineOptions {
+    pub point_read_slots: usize,
+    pub capture: CaptureMode,
+    pub replication: Option<Arc<Replication>>,
+    pub cluster: Option<Arc<Cluster>>,
+    pub stop_context: Option<crate::failover::StopContext>,
+}
 
 pub async fn initialize(db: &Db) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     storage::initialize(db, WORK_BUDGET).await?;
@@ -46,27 +144,77 @@ pub async fn serve_with_point_reads(
     point_read_slots: usize,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if point_read_slots > MAX_POINT_READ_SLOTS {
+    configure_cluster(&db, false).await?;
+    Replication::open(db.clone(), false, None, None).await?;
+    let capture = configure_capture(&db, false).await?;
+    serve_configured(
+        db,
+        listener,
+        password,
+        tls,
+        recorder,
+        EngineOptions {
+            point_read_slots,
+            capture,
+            replication: None,
+            cluster: None,
+            stop_context: None,
+        },
+        shutdown,
+    )
+    .await
+}
+
+pub async fn serve_configured(
+    db: Arc<Db>,
+    listener: TcpListener,
+    password: Option<Bytes>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    recorder: &slatedb_common::metrics::MetricsRecorderHelper,
+    options: EngineOptions,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(cluster) = &options.cluster {
+        if !cluster.belongs_to(&db) {
+            return Err("cluster configuration belongs to a different database".into());
+        }
+    } else {
+        configure_cluster(&db, false).await?;
+    }
+    if options.point_read_slots > MAX_POINT_READ_SLOTS {
         return Err("point-read slots exceed the server limit".into());
     }
     let directory = Arc::new(Connections::new(
         password.as_ref(),
         listener.local_addr()?.port(),
     )?);
+    if options.replication.is_none() {
+        Replication::open(db.clone(), false, None, None).await?;
+    } else if tls.is_none() {
+        return Err("replication requires TLS".into());
+    }
+    let port = listener.local_addr()?.port();
     let (engine, mut worker) = Engine::start(
         db.clone(),
         Duration::from_millis(50),
         WORK_BUDGET,
         recorder,
-        point_read_slots,
+        options,
     );
+    let follower = engine
+        .replication
+        .clone()
+        .map(|replication| tokio::spawn(replication.run(engine.clone(), port)));
     let mut connections = JoinSet::new();
-    let (drain, _) = watch::channel(false);
+    let admin = engine.admin.clone();
+    let drain = &admin.drain;
+    let mut command_stop = drain.subscribe();
     let mut next_id = 1;
     tokio::pin!(shutdown);
     let early_exit = loop {
         tokio::select! {
             biased;
+            _ = command_stop.changed() => break None,
             result = &mut worker => break Some(result),
             _ = &mut shutdown => break None,
             Some(_) = connections.join_next() => {}
@@ -97,8 +245,18 @@ pub async fn serve_with_point_reads(
         }
     };
     drop(listener);
+    if let Some(follower) = follower {
+        follower.abort();
+        let _ = follower.await;
+    }
     if early_exit.is_none() {
-        let _ = drain.send(true);
+        drain.send_if_modified(|stop| {
+            if stop.is_some() {
+                return false;
+            }
+            *stop = Some(Stop::Signal);
+            true
+        });
         let _ = tokio::time::timeout(WORK_BUDGET + WRITE_BUDGET, async {
             while connections.join_next().await.is_some() {}
         })
@@ -113,12 +271,29 @@ pub async fn serve_with_point_reads(
             Err(error) => {
                 worker.abort();
                 let _ = worker.await;
+                let _ = tokio::time::timeout(WORK_BUDGET, db.close()).await;
                 return Err(error.into());
             }
         },
     };
+    let finalize = async {
+        let stop = *drain.borrow();
+        if stop.is_some() {
+            admin.wait_for_save().await;
+        }
+        if let Some(Stop::Command { save }) = stop {
+            db.flush().await?;
+            if save {
+                crate::operations::create_checkpoint(&db).await?;
+            }
+        }
+        Ok::<_, crate::operations::Error>(())
+    };
+    let flushed = tokio::time::timeout(WORK_BUDGET, finalize).await;
     tokio::time::timeout(WORK_BUDGET, db.close()).await??;
     result??;
+    flushed??;
+    tokio::time::timeout(WORK_BUDGET, admin.finish_stop()).await??;
     Ok(())
 }
 
@@ -127,7 +302,7 @@ async fn accept_connection(
     engine: Engine,
     id: i64,
     password: Option<Bytes>,
-    mut drain: watch::Receiver<bool>,
+    mut drain: watch::Receiver<Option<Stop>>,
     tls: Option<tokio_rustls::TlsAcceptor>,
     directory: Arc<Connections>,
 ) -> io::Result<()> {
@@ -166,7 +341,7 @@ async fn run_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     engine: Engine,
     session: Session,
-    drain: watch::Receiver<bool>,
+    drain: watch::Receiver<Option<Stop>>,
     mut killed: watch::Receiver<()>,
     inbox: Inbox,
 ) -> io::Result<()> {
@@ -185,14 +360,14 @@ async fn connection(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     engine: Engine,
     mut session: Session,
-    mut drain: watch::Receiver<bool>,
+    mut drain: watch::Receiver<Option<Stop>>,
     mut inbox: Inbox,
 ) -> io::Result<()> {
     let mut monitor = None;
     let mut decoder = Decoder::default();
     let mut input = BytesMut::new();
     let mut chunk = [0; 8192];
-    while !*drain.borrow() {
+    while drain.borrow().is_none() {
         let (args, size) = match decoder.decode(&mut input) {
             Ok(Some(frame)) => frame,
             Ok(None) if input.len() < MAX_FRAME => {
@@ -241,6 +416,29 @@ async fn connection(
                 return Ok(());
             }
         };
+        if let Some(replication) = &engine.replication
+            && crate::replication::Upgrade::is_request(&args)
+        {
+            if let (Some(upgrade), Some(ip)) = (
+                crate::replication::Upgrade::parse(&args),
+                session.replication_ip(),
+            ) && input.is_empty()
+                && upgrade.accepts(engine.cluster.as_deref())
+            {
+                return tokio::select! {
+                    _ = drain.changed() => Ok(()),
+                    result = upgrade.serve(replication, ip, stream) => result,
+                };
+            }
+            write_reply(
+                &mut stream,
+                &Reply::error("ERR invalid or unauthorized Kvslate PSYNC"),
+                session.protocol,
+                WRITE_BUDGET,
+            )
+            .await?;
+            return Ok(());
+        }
         {
             let waiting = session.wait_to_admit(&args);
             tokio::pin!(waiting);
@@ -284,7 +482,8 @@ async fn connection(
             }
         }
         let started = std::time::Instant::now();
-        let can_park = session.may_block(&args[0]);
+        let can_park = session.may_block(&args[0])
+            || engine.replication.is_some() && crate::command::replication::is_wait(&args[0]);
         let protocol = session.protocol;
         let mut buffered_bytes = 0;
         let mut push_bytes = 0;

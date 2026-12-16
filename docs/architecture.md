@@ -22,60 +22,64 @@ flowchart LR
 A write reply carries the sequence of its commit. A read or state-dependent error carries the sequence of its snapshot.
 Kvslate releases that reply only after SlateDB makes the sequence durable.
 SlateDB can flush several commits together. The engine can process more commands while clients wait for that flush.
-Argument errors and session-only commands can return without a storage wait. Replies on each connection follow request order.
 
-With concurrent snapshot slots enabled, an eligible standalone `GET` captures a snapshot and its time in engine order.
-It reads outside the engine and follows the same durability rule. When all slots are in use, the engine runs the read.
+Argument errors and session-only commands can return without a storage wait. Replies on each connection are in request order.
+
+If concurrent snapshot slots are enabled, an eligible standalone `GET` captures a snapshot and its time in engine order.
+This `GET` reads outside the engine and obeys the same durability rule. When all slots are in use, the engine runs the read.
 
 ## Storage and key layout
 
-SlateDB manages the write-ahead log (WAL), sorted tables, caching, compaction, and writer fencing.
+SlateDB manages the write-ahead log (WAL), sorted tables, the cache, compaction, and writer fencing.
 In S3 mode, a replacement writer can replay the store from its prefix with an empty local disk.
 
 Kvslate uses bytewise ordered keys. Each row class has its own prefix.
 Numeric components use big-endian order. Binary components escape zero bytes and end with a delimiter.
-Deadline keys put a sign-adjusted timestamp first so maintenance can scan them in time order.
+Deadline keys put a sign-adjusted timestamp first so that maintenance can scan them in time order.
 
 | Record | Contents |
 | --- | --- |
 | Store metadata | Active formats, generation counter, namespace catalog, and pointers to active epochs. |
-| Root | One row per stored key in an epoch. It stores the type, optional deadline, and inline value or collection metadata. |
+| Root | One row for each stored key in an epoch. The row stores the type, the optional deadline, and the inline value or the collection metadata. |
 | Child | A row under the epoch, key, and generation. The row class selects the field, member, position, or index. |
 | Expiry index | A deadline and the identity of the root or hash field that owns it. |
 | Reclamation job | A retired generation or epoch and the position where cleanup resumes. |
 
 Strings, JSON documents, t-digests, and time series store values in roots.
 Hashes and sets use individual fields or members. Lists and streams use ordered positions or IDs.
-Sorted sets keep a member index and a score index in the same transaction.
-Stream groups, consumers, and pending deliveries also use generation-scoped rows.
 Bloom filters store layers as child rows. Sorted integers store each member in unsigned order.
 
+Sorted sets keep a member index and a score index in the same transaction.
+Stream groups, consumers, and pending deliveries also use generation-scoped rows.
+
 A new collection receives a generation from a durable counter. The root points to its current generation.
-Deleting or replacing a collection retires its old generation in the same transaction.
-A new value at the same key has its own generation. Cleanup of the old generation cannot remove its rows.
+If a command deletes or replaces a collection, the same transaction retires the old generation.
+A new value at the same key has its own generation. Cleanup of the old generation cannot remove the rows of the new value.
 
 ## Expiry and reclamation
 
 Kvslate stores absolute Unix deadlines in milliseconds and applies expiry on reads.
-A key expires after its deadline. An expiry command deletes the key if the new deadline is at or before the current time.
+A key expires after its deadline.
+If the new deadline of an expiry command is at or before the current time, the command deletes the key.
 A hash field expires at its deadline. SlateDB does not apply native row TTL to these records.
 
 Maintenance reloads each expiry candidate and compares its identity and deadline with the live record.
-It deletes expired records and works through retired generations and epochs in bounded batches.
+Maintenance deletes expired records. It processes retired generations and epochs in bounded batches.
 Each batch updates its resume position with its deletions. SlateDB compaction later reclaims physical space.
 
-Kvslate keeps effective time nondecreasing within a process. If a replacement clock runs behind, an unswept expired key can reappear.
-Keep writer clocks synchronized.
+Kvslate keeps effective time nondecreasing within a process.
+If the clock of a replacement writer runs behind, an unswept expired key can become visible again.
+Thus the clocks of all writers must stay synchronized.
 
 ## Transactions
 
 `MULTI` queues commands. `EXEC` evaluates them in one transaction and publishes one commit.
 Later commands in the batch can read earlier staged writes. A runtime command error appears in its reply slot.
-An invalid queued command aborts the batch. If the aggregate reply exceeds the limit, Kvslate discards the batch.
+An invalid queued command aborts the batch. If the aggregate reply is larger than the limit, Kvslate discards the batch.
 
 `WATCH` detects writes, expiry, and changes to the active epoch.
 If a watched key changes, `EXEC` returns null and discards the batch.
-See [transaction commands](commands/connection.md#transactions) for client rules.
+The [transaction commands](commands/connection.md#transactions) section gives the client rules.
 
 ## Namespaces
 
@@ -91,14 +95,15 @@ Old cursors and watches cannot follow a scope into its new epoch.
 ## Blocking commands and Pub/Sub
 
 An eligible blocking command parks in a bounded waiter registry and releases its admission permits.
-The engine checks parked requests in order after relevant durable changes.
+The engine examines parked requests in order after relevant durable changes.
 A destructive wake commits its own transaction before Kvslate replies.
 A timeout, disconnect, or explicit unblock can end the wait. A restart clears the waiter registry.
 
 Pub/Sub uses the authenticated namespace. Database selection does not change the subscription scope.
 The engine orders publications with data commands. It queues deliveries after the relevant sequence becomes durable.
-Subscriptions and messages stay in process memory. A restart drops them.
-If a subscriber queue fills, Kvslate disconnects that subscriber.
+
+Subscriptions and messages stay in process memory. A restart removes them.
+If a subscriber queue becomes full, Kvslate disconnects that subscriber.
 
 ## Limits
 
@@ -110,23 +115,114 @@ If a subscriber queue fills, Kvslate disconnects that subscriber.
 | Blocked requests | 32 parked requests and 8 MiB total. Each request can use up to 32 keys. |
 | Transaction | 128 queued commands and 1 MiB of frames. Up to 256 watched keys and 1 MiB of key bytes. |
 | Time | Two seconds for a socket write. Ten seconds each for engine work and durability. |
-| Collection work | Many operations limit work to 4,096 rows and 2 MiB. See the applicable [command page](commands/README.md). |
+| Collection work | Many operations limit work to 4,096 rows and 2 MiB. The applicable [command page](commands/README.md) gives the limit. |
+
+## Change capture
+
+If change capture is enabled, each transaction that changes data stores one versioned record with its final row effects.
+The effects include absolute deadlines and epoch changes.
+Offsets increase by one per record. The record and its data become visible together at the WAL durability barrier.
+A consumer starts from a consistent snapshot and reads from the offset that follows it.
+
+The feed keeps up to 4,096 records, 64 GiB of payload slots, or one hour of history.
+Maintenance trims acknowledged and expired history in bounded pages.
+If the position of a consumer is outside the retained history, the consumer must bootstrap again.
+
+A restart with capture disabled ends the current stream. A later restart with capture enabled starts a new stream identity.
+If you restore a checkpoint, the result is an independent store.
+If capture is enabled on that store, its capture stream gets its own identity.
+
+## Replication
+
+Each replica has its own SlateDB prefix and a read-only ordered engine.
+The replica installs a consistent checkpoint view.
+Then it applies resolved records from the primary that come after the offset of that view.
+Each record commits with its applied offset. Gaps require a new checkpoint.
+Replicas hide expired values on reads. The stream supplies the deletions for expiry and reclamation.
+
+When a replica lags or disconnects, the primary keeps its usual durable reply rule.
+A supervised handoff seals the source and binds its final offset to one replica before promotion.
+The [replication commands](commands/replication.md) page gives the setup and handoff steps.
+
+## Search
+
+An index belongs to one database or named namespace. Its definition and document keys are durable.
+Writes maintain document keys in the data transaction. Queries read indexed keys and current field values from the same snapshot.
+Key and field deadlines apply at the query time. Later commands in `EXEC` see earlier writes in the batch.
+
+A build reads a SlateDB snapshot in bounded pages. `FT.INFO` reports its sequence and progress.
+Each page examines the current transaction before it adds a key. Writes that occur during a build keep the same index up to date.
+After a restart, the build continues from its stored cursor with a new snapshot.
+When the build finishes, the engine publishes the index at the ordinary durability barrier.
+
+A flush switches to an empty epoch and keeps the index definitions. Maintenance reclaims dropped generations and retired epochs in pages.
+The [search commands](commands/search.md) page gives the commands and limits.
+
+## Cluster mode
+
+Each primary has one ordered engine and an independent SlateDB prefix.
+The operator installs a full slot map before the primary serves clients.
+A durable local record binds the node ID, topology version, and ownership epoch.
+The session rejects commands for a different primary and commands that use more than one slot.
+The ordered engine commits the slot index together with the affected roots. This rule also applies to expiry changes.
+
+An offline transfer fences writes on the source and stages a bounded image on the target.
+Then it releases the old ownership before it activates the new owner.
+A live transfer copies a durable slot snapshot while the source serves writes.
+The target catches up from the durable change stream of the source.
+Then the source fences the final changes before it releases ownership.
+The two transfer types accept a slot image of at most 4,096 rows and less than 2 MiB.
+
+During the TLS replication handshake, each shard replica makes sure that its topology binding is correct.
+The installed image of the replica includes the slot index.
+
+Cluster mode does not support ASK redirects, failover of a cluster shard, or search.
+The [cluster commands](commands/cluster.md) page gives the setup and limits.
+
+## Failover
+
+Standalone failover uses a separate supervisor process, `kvslate-supervisor`.
+A lease in the shared object store lets only one supervisor act at a time.
+The supervisor sends a durable probe write to the writer to detect a failure.
+Then it starts a new writer on the same prefix, or it promotes a warm replica.
+The storage fence stops the old writer.
+Clients use one stable endpoint and do not connect to the writers directly.
+
+The [standalone failover](commands/failover.md) page gives the setup steps.
 
 ## Failure and recovery
 
-`READY` means the writer has opened the store, verified its format, and started the listener.
-If the writer loses storage access or misses the durability deadline, Kvslate stops serving.
+`READY` means that the writer opened the store, made sure that it can read the format, and started the listener.
+If the writer loses storage access or misses the durability deadline, Kvslate stops the service to clients.
 If a connection closes before its reply, the write can still be durable.
-After recovery, examine the state before you retry a write with side effects.
 
-Withdraw the endpoint and stop the old writer before a handoff. Start the replacement with the same store location.
-Wait for `READY` before you route clients to the replacement.
+After recovery, examine the state before you retry a write that has side effects.
 
-To take a persistent checkpoint, stop the serving writer and run `kvslated checkpoint` with the same store configuration.
-Use `kvslated inspect-checkpoint CHECKPOINT` to examine it.
-Use `kvslated restore CHECKPOINT DESTINATION` to restore into a fresh prefix.
-Before you route clients to the restored prefix, start Kvslate there and examine the restored values.
+To hand off a store to a replacement writer, do these steps:
+
+1. Withdraw the endpoint.
+2. Stop the old writer.
+3. Start the replacement writer with the same store location.
+4. Wait for `READY`.
+5. Route clients to the replacement writer.
+
+On a standalone writable primary, the operator can create a background checkpoint with [`BGSAVE`](commands/connection.md#administration).
+A stop of the writer is not necessary for this checkpoint.
+
+To take a persistent checkpoint offline, do these steps:
+
+1. Stop the writer that serves the store.
+2. Run `kvslated checkpoint` with the same store configuration.
+3. To examine the checkpoint, run `kvslated inspect-checkpoint CHECKPOINT`.
+
+To restore a checkpoint, do these steps:
+
+1. Run `kvslated restore CHECKPOINT DESTINATION`. The destination must be a fresh prefix.
+2. Start Kvslate on the restored prefix.
+3. Examine the restored values.
+4. Route clients to the restored prefix.
 
 New layouts become active in the same transaction as the writes that need them.
-At startup, Kvslate rejects layouts that it cannot read and incomplete restores.
+At startup, Kvslate rejects layouts that it cannot read. It also rejects restores that are not completed.
+
 To use an older binary after a format change, restore a checkpoint from before the change into a separate prefix.

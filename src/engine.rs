@@ -8,12 +8,15 @@ use slatedb::{Db, DbStatus};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+use crate::admin::{Admin, Command as AdminCommand, SAVE_UNSUPPORTED, Stop};
 use crate::command::{DataCommand, strings::StringCommand};
 use crate::command::{blocking::Blocking, keys::KeyCommand, scans::Scan};
 use crate::keyspace::{self, Access, Effects, NamespaceId, Scope, WorkBudget};
 use crate::pubsub::{self, Registry};
+use crate::replication::Replication;
 use crate::resp::Reply;
 use crate::scan::Cursors;
+use crate::server::EngineOptions;
 use crate::storage::{PointView, StorageError, Txn};
 use crate::telemetry::EngineMetrics;
 use crate::transaction::{Batch, Queued, WatchedKey, Watches};
@@ -32,11 +35,16 @@ pub(crate) struct Engine {
     count: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     metrics: Arc<EngineMetrics>,
+    pub(crate) capture_enabled: bool,
+    pub(crate) replication: Option<Arc<Replication>>,
+    pub(crate) cluster: Option<Arc<crate::cluster::Cluster>>,
     pub(crate) pubsub: Arc<Registry>,
     pub(crate) scripting: Arc<crate::scripting::Scripting>,
+    pub(crate) admin: Arc<Admin>,
 }
 
 pub(crate) enum Job {
+    Admin(AdminCommand),
     Data(DataCommand),
     Scan(Scan),
     Keys(crate::scan::Glob),
@@ -53,6 +61,9 @@ pub(crate) enum Job {
         deadline: Option<Instant>,
     },
     Unblock(i64, bool),
+    Changes(crate::changes::Request),
+    Replication(crate::replication::Job),
+    Cluster(crate::command::cluster::Request),
 }
 
 impl From<DataCommand> for Job {
@@ -61,8 +72,25 @@ impl From<DataCommand> for Job {
     }
 }
 
+pub(crate) type WritePosition = Arc<std::sync::Mutex<Option<crate::changes::Position>>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClusterRoute {
+    pub(crate) slot: u16,
+    pub(crate) writes: bool,
+    pub(crate) readonly: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ClientWrite {
+    pub writes: bool,
+    pub position: Option<WritePosition>,
+    pub cluster_route: Option<ClusterRoute>,
+}
+
 struct Request {
     admitted: Instant,
+    client_write: ClientWrite,
     command: Job,
     access: Access,
     response: oneshot::Sender<Reply>,
@@ -172,19 +200,24 @@ impl Engine {
         maintenance: Duration,
         budget: Duration,
         recorder: &MetricsRecorderHelper,
-        point_read_slots: usize,
+        mut options: EngineOptions,
     ) -> (Self, tokio::task::JoinHandle<Result<(), EngineError>>) {
         let (queue, requests) = mpsc::channel(WORK_COUNT);
         let metrics = Arc::new(EngineMetrics::new(recorder));
         let pubsub = Arc::new(Registry::default());
         let scripting = Arc::new(crate::scripting::Scripting::default());
+        let admin = Arc::new(Admin::new(db.clone(), options.stop_context.take()));
         let engine = Self {
             queue,
             count: Arc::new(Semaphore::new(WORK_COUNT)),
             bytes: Arc::new(Semaphore::new(WORK_BYTES)),
             metrics: metrics.clone(),
+            capture_enabled: options.capture.enabled || options.replication.is_some(),
+            replication: options.replication.clone(),
+            cluster: options.cluster.clone(),
             pubsub: pubsub.clone(),
             scripting: scripting.clone(),
+            admin: admin.clone(),
         };
         (
             engine,
@@ -194,8 +227,8 @@ impl Engine {
                 maintenance,
                 budget,
                 metrics,
-                point_read_slots,
-                (pubsub, scripting),
+                options,
+                (pubsub, scripting, admin),
             )),
         )
     }
@@ -223,6 +256,17 @@ impl Engine {
         size: usize,
         access: Access,
     ) -> Option<Reply> {
+        self.execute_client(command, size, access, ClientWrite::default())
+            .await
+    }
+
+    pub(crate) async fn execute_client(
+        &self,
+        command: impl Into<Job>,
+        size: usize,
+        access: Access,
+        client_write: ClientWrite,
+    ) -> Option<Reply> {
         let busy = || {
             self.metrics.rejected.increment(1);
             Some(Reply::error("TRYAGAIN Kvslate is busy"))
@@ -237,6 +281,7 @@ impl Engine {
         match self.queue.try_send(Request {
             admitted: Instant::now(),
             command: command.into(),
+            client_write,
             access,
             response,
             size,
@@ -258,15 +303,23 @@ async fn run(
     maintenance: Duration,
     budget: Duration,
     metrics: Arc<EngineMetrics>,
-    point_read_slots: usize,
-    services: (Arc<Registry>, Arc<crate::scripting::Scripting>),
+    options: EngineOptions,
+    services: (Arc<Registry>, Arc<crate::scripting::Scripting>, Arc<Admin>),
 ) -> Result<(), EngineError> {
-    let (pubsub, scripting) = services;
+    let (pubsub, scripting, admin) = services;
     let status = db.subscribe();
     let mut closed = status.clone();
     let mut publishes = JoinSet::new();
+    let EngineOptions {
+        point_read_slots,
+        capture,
+        replication,
+        cluster,
+        ..
+    } = options;
     let read_slots = Arc::new(Semaphore::new(point_read_slots));
     let mut now = 0;
+    let mut image = 0u64;
     let mut cursors = Cursors::default();
     let mut watches = Watches::default();
     let mut waiters = Waiters::default();
@@ -274,8 +327,14 @@ async fn run(
     waiter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let startup = Txn::begin(&db)?;
     let mut default_epoch = startup.resolve_epoch(0).await?;
-    startup.read_format().await?;
+    let search_installed = startup.read_format().await?;
     let mut epoch_format = startup.epoch_format();
+    let writable = replication
+        .as_ref()
+        .is_none_or(|replication| replication.writable());
+    let (mut search_writes, mut search_active) =
+        crate::search::Maintenance::resume(&startup, search_installed && writable).await?;
+    let mut search = crate::search::Maintenance::default();
     drop(startup);
     let mut maintenance_seq = 0;
     let mut retirements = HashMap::new();
@@ -319,16 +378,38 @@ async fn run(
                 Some(done) = publishes.join_next() => { done??; continue; }
                 _ = waiter_tick.tick(), if !waiters.is_empty() => continue,
                 _ = &mut next_sweep => {
-                    if status.borrow().durable_seq >= maintenance_seq {
+                    if status.borrow().durable_seq >= maintenance_seq
+                        && replication.as_ref().is_none_or(|replication| replication.writable()) {
+
                         let started = Instant::now();
                         now = monotonic_wall(now);
                         let work = async {
-                            let txn = Txn::begin(&db)?;
-                            let expiry = txn.sweep_expired(now, 32).await?;
+                            let mut txn = Txn::begin_capturing(&db, capture.enabled || replication.is_some())?;
+                            if let Some(writes) = &search_writes {
+                                txn.attach_search(writes.clone());
+                            }
+                            if cluster.is_some() {
+                                txn.enable_slot_index();
+                            }
+                            let snapshot = txn.snapshot_seq();
+                            if capture.initialized || replication.is_some() {
+                                txn.trim_capture(now, replication.is_some()).await?;
+                            }
+                            let expiry = if cluster.as_ref().is_some_and(|cluster| cluster.expiry_paused()) {
+                                Default::default()
+                            } else {
+                                txn.sweep_expired(now, 32).await?
+                            };
                             let reclaim = txn.reclaim_page(64).await?;
+                            if search_active {
+                                search_active = search.tick(&db, &txn).await?;
+                            }
                             let changes = txn.take_changes();
                             let retired = txn.take_retirements();
-                            let sequence = txn.commit().await?;
+                            let sequence = txn.commit_at(now).await?;
+                            if sequence > snapshot {
+                                maintenance_seq = sequence;
+                            }
                             watches.record(changes);
                             record_retirements(&mut retirements, retired, &metrics);
                             Ok::<_, StorageError>((expiry, reclaim, sequence))
@@ -337,7 +418,6 @@ async fn run(
                             .await.map_err(|_| EngineError::ExecutionTimeout)??;
                         metrics.maintenance_work.record(started.elapsed().as_secs_f64());
                         if expiry.entries > 0 || reclaim.worked() {
-                            maintenance_seq = sequence;
                             let started = reclaim.completed_generation
                                 .and_then(|generation| retirements.remove(&generation));
                             let status = status.clone();
@@ -373,12 +453,156 @@ async fn run(
         };
         let Request {
             admitted,
+            client_write,
             mut command,
             access,
             response,
             size,
             permits,
         } = request;
+        let checkpoint_allowed =
+            || cluster.is_none() && replication.as_ref().is_none_or(|repl| repl.writable());
+        if let Job::Admin(command) = command {
+            let reply = match command {
+                AdminCommand::LastSave => Reply::Integer(admin.persistence().last_save),
+                AdminCommand::BgSave if checkpoint_allowed() => admin.bgsave(budget).await,
+                AdminCommand::BgSave | AdminCommand::Shutdown { save: true }
+                    if !checkpoint_allowed() =>
+                {
+                    Reply::error(SAVE_UNSUPPORTED)
+                }
+                AdminCommand::Abort => Reply::error("ERR No shutdown in progress."),
+                AdminCommand::Shutdown { save } => {
+                    let planned = tokio::time::timeout(
+                        budget,
+                        admin.prepare_stop(replication.as_ref().map(|repl| repl.id())),
+                    )
+                    .await;
+                    if matches!(planned, Ok(Ok(()))) {
+                        requests.close();
+                        admin.drain.send_replace(Some(Stop::Command { save }));
+                        let _ = response.send(Reply::Silent);
+                        break;
+                    }
+                    tracing::warn!(?planned, "could not record planned shutdown");
+                    Reply::error("ERR Could not record Kvslate planned shutdown")
+                }
+                AdminCommand::BgSave => unreachable!(),
+            };
+            let _ = response.send(reply);
+            continue;
+        }
+        if let Job::Cluster(request) = command {
+            use crate::cluster::transfer::Request as Transfer;
+            let wakes = matches!(
+                request,
+                crate::command::cluster::Request::Transfer(
+                    Transfer::Seal { .. } | Transfer::Release { .. } | Transfer::Activate(_)
+                ),
+            );
+            let live_fence = matches!(
+                request,
+                crate::command::cluster::Request::Live(crate::cluster::live::Request::Fence { .. }),
+            );
+            now = monotonic_wall(now);
+            let cluster = cluster.as_ref().expect("cluster job on standalone engine");
+            let reply = tokio::time::timeout(
+                budget * 2,
+                cluster.execute(&db, request, now, replication.as_deref()),
+            )
+            .await
+            .map_err(|_| EngineError::ExecutionTimeout)??;
+            if wakes && reply == Reply::Simple("OK")
+                || live_fence && crate::cluster::live::fenced(&reply)
+            {
+                watches.invalidate();
+                waiters.mark_ready(&Default::default(), true, status.borrow().durable_seq);
+            }
+            let _ = response.send(reply);
+            continue;
+        }
+        if let Job::Replication(job) = command {
+            if let Some(cluster) = &cluster {
+                use crate::replication::Job as Repl;
+                let allowed = match &job {
+                    Repl::Follow(endpoint, _) => cluster.follow_binding(endpoint).is_some(),
+                    Repl::Promote | Repl::Fence(_) | Repl::Proof(..) => false,
+                    _ => true,
+                };
+                if !allowed {
+                    let _ = response.send(Reply::error(
+                        "ERR replication operation conflicts with the cluster topology",
+                    ));
+                    continue;
+                }
+            }
+            let replacing_image = matches!(
+                job,
+                crate::replication::Job::Follow(..) | crate::replication::Job::Begin(_)
+            );
+            let replication = replication
+                .as_ref()
+                .expect("replication job on standalone engine");
+            let result = tokio::time::timeout(budget * 2, replication.execute(&db, job))
+                .await
+                .map_err(|_| EngineError::ExecutionTimeout)??;
+            let (reply, reload) = result;
+            if replacing_image && reload {
+                image = image.checked_add(1).ok_or(StorageError::Format)?;
+                cursors = Cursors::default();
+            }
+            if reload {
+                let txn = Txn::begin(&db)?;
+                default_epoch = txn.resolve_epoch(0).await?;
+                let search_installed = txn.read_format().await?;
+                epoch_format = txn.epoch_format();
+                // A replica serves search from the applied rows. On promotion,
+                // resume maintenance and attach the applied definitions to writes.
+                search = crate::search::Maintenance::default();
+                (search_writes, search_active) = crate::search::Maintenance::resume(
+                    &txn,
+                    search_installed && replication.writable(),
+                )
+                .await?;
+                watches.invalidate();
+                waiters.mark_ready(&Default::default(), true, txn.snapshot_seq());
+            }
+            let _ = response.send(reply);
+            continue;
+        }
+        let mut sealed = false;
+        if let Some((cluster, route)) = cluster.as_ref().zip(client_write.cluster_route) {
+            if let Err(reply) = cluster.route(
+                Some(route.slot),
+                route.writes,
+                route.readonly,
+                replication.as_deref(),
+            ) {
+                let _ = response.send(reply);
+                continue;
+            }
+            sealed = cluster.sealed(route.slot);
+        }
+        if client_write.writes && cluster.as_ref().is_some_and(|cluster| !cluster.writable()) {
+            let _ = response.send(Reply::error(
+                "READONLY Kvslate cluster node has no writable shard",
+            ));
+            continue;
+        }
+        if let Some(replication) = &replication {
+            if !replication.writable()
+                && (client_write.writes || matches!(command, Job::Changes(_)))
+            {
+                let _ = response.send(replication.readonly());
+                continue;
+            }
+            if replication.unavailable() {
+                let _ = response.send(Reply::error(
+                    "LOADING Kvslate replica is installing a checkpoint",
+                ));
+                continue;
+            }
+        }
         if let Job::Wait {
             command,
             ticket,
@@ -444,11 +668,32 @@ async fn run(
             metrics.snapshot_fallbacks.increment(1);
         }
         let topology = command.changes_topology();
+        let search_ddl = matches!(
+            command,
+            Job::Data(DataCommand::Search(
+                crate::command::search::Request::Create(..)
+                    | crate::command::search::Request::Drop(..)
+            ))
+        );
         let mut registration = None;
         let mut parked = None;
-        let (effects, sequence, ttl_rewrite_bytes) = tokio::time::timeout(budget, async {
-            let txn = Txn::begin(&db)?;
-            if !access.authorized(&txn).await? {
+        let mut checkpoint = false;
+        let result = tokio::time::timeout(budget, async {
+            let mut txn = if sealed
+                || replication
+                    .as_ref()
+                    .is_some_and(|replication| !replication.writable())
+            {
+                Txn::begin_read_only(&db)?
+            } else {
+                Txn::begin_capturing(&db, capture.enabled || replication.is_some())?
+            };
+            if cluster.is_some() {
+                txn.enable_slot_index();
+            }
+            if (access.revision.is_some() && access.image != image)
+                || !access.authorized(&txn).await?
+            {
                 return Ok((keyspace::revoked_token().into(), txn.snapshot_seq(), 0));
             }
             let epoch = if access.namespace == 0 {
@@ -457,6 +702,9 @@ async fn run(
                 txn.resolve_epoch(access.namespace).await?
             };
             txn.set_epoch(epoch);
+            if let Some(writes) = &search_writes {
+                txn.attach_search(writes.clone());
+            }
             if epoch_format {
                 txn.use_epoch_format();
             }
@@ -500,6 +748,8 @@ async fn run(
                     }
                     effects
                 }
+                Job::Admin(_) | Job::Replication(_) | Job::Cluster(_) => unreachable!(),
+                Job::Changes(request) => txn.change_diagnostic(request, now).await?.into(),
                 Job::Unblock(client, as_error) => {
                     let unblocked = waiters.unblock(client, as_error);
                     let count = i64::from(unblocked.is_some());
@@ -514,7 +764,9 @@ async fn run(
                     Reply::Integer(count).into()
                 }
                 Job::AuthenticateNamespace(token, send) => {
-                    let identity = keyspace::authenticate_namespace(&txn, &token).await?;
+                    let identity = keyspace::authenticate_namespace(&txn, &token)
+                        .await?
+                        .map(|access| Access { image, ..access });
                     let _ = send.send(identity);
                     Reply::Simple("OK").into()
                 }
@@ -532,13 +784,21 @@ async fn run(
                 Job::PubSub(action) => pubsub.evaluate(pubsub::scope(access), action),
                 Job::Script(request) => {
                     scripting
-                        .evaluate(&txn, scope, pubsub::scope(access), request, now)
+                        .evaluate(
+                            &txn,
+                            scope,
+                            pubsub::scope(access),
+                            request,
+                            now,
+                            &mut crate::scripting::Budget::default(),
+                        )
                         .await?
                 }
                 Job::Subscription(id, command) => {
                     pubsub.subscribe(id, pubsub::scope(access), command)
                 }
-                Job::Exec(batch) => {
+                Job::Exec(mut batch) => {
+                    let scheduled = admin.prepare_batch(&mut batch, checkpoint_allowed());
                     let Some(effects) = crate::transaction::evaluate(
                         &txn,
                         scope,
@@ -560,15 +820,39 @@ async fn run(
                             0,
                         ));
                     };
+                    checkpoint = scheduled && matches!(effects.reply, Reply::Array(_));
                     effects
                 }
             };
+            if txn.cluster_script_rejected() {
+                return Ok((
+                    Reply::error(crate::command::scripting::UNDECLARED_KEY).into(),
+                    snapshot,
+                    0,
+                ));
+            }
             let changes = txn.take_changes();
             let retired = txn.take_retirements();
             let ttl_rewrite_bytes = txn.ttl_rewrite_bytes();
             let changed_default = txn.new_default_epoch();
             let used_epoch_format = txn.epoch_format();
-            let sequence = txn.commit().await?;
+            let search_changed =
+                txn.search_activated() || (search_active && (search_ddl || topology));
+            let updated_search = if search_changed {
+                crate::search::Writes::load(&txn).await?
+            } else {
+                None
+            };
+            let (sequence, position) = txn.commit_with_position(now).await?;
+            if search_changed {
+                search_writes = updated_search;
+                search_active = true;
+            }
+            if let Some(position) = position
+                && let Some(client_position) = &client_write.position
+            {
+                *client_position.lock().unwrap() = Some(position);
+            }
             if let Some(epoch) = changed_default {
                 default_epoch = epoch;
             }
@@ -583,11 +867,24 @@ async fn run(
             Ok((effects, sequence, ttl_rewrite_bytes))
         })
         .await
-        .map_err(|_| EngineError::ExecutionTimeout)??;
+        .map_err(|_| EngineError::ExecutionTimeout)?;
+        let (effects, sequence, ttl_rewrite_bytes) = match result {
+            Err(StorageError::ReadOnly) if replication.is_some() => {
+                let _ = publication
+                    .response
+                    .send(replication.as_ref().unwrap().readonly());
+                continue;
+            }
+            result => result?,
+        };
+        if checkpoint {
+            admin.bgsave(budget).await;
+        }
         if let Some((command, epoch)) = parked {
             waiters.park(
                 Request {
                     admitted,
+                    client_write,
                     command,
                     access,
                     size,
@@ -621,6 +918,8 @@ async fn run(
             publishes.spawn(publish);
         }
     }
+    drop(requests);
+    drop(waiters);
     while let Some(done) = publishes.join_next().await {
         done??;
     }
@@ -687,7 +986,7 @@ mod tests {
             Duration::from_secs(60),
             WORK_BUDGET,
             &MetricsRecorderHelper::noop(),
-            0,
+            EngineOptions::default(),
         );
         let mut calls = JoinSet::new();
         for _ in 0..8 {
@@ -768,7 +1067,7 @@ mod tests {
             Duration::from_secs(60),
             WORK_BUDGET,
             &MetricsRecorderHelper::noop(),
-            0,
+            EngineOptions::default(),
         );
         let DataCommand::Blocking(command) = data(&["BLPOP", "list", "0"]) else {
             unreachable!()
@@ -780,6 +1079,7 @@ mod tests {
                 .queue
                 .send(Request {
                     admitted: Instant::now(),
+                    client_write: ClientWrite::default(),
                     command: Job::Wait {
                         client: 1,
                         command,
@@ -877,7 +1177,7 @@ mod tests {
             Duration::from_secs(60),
             WORK_BUDGET,
             &MetricsRecorderHelper::noop(),
-            0,
+            EngineOptions::default(),
         );
         let (kill, _) = watch::channel(());
         let mut subscriber = engine.pubsub.attach(1, kill);
@@ -907,6 +1207,7 @@ mod tests {
                 .queue
                 .try_send(Request {
                     admitted: Instant::now(),
+                    client_write: ClientWrite::default(),
                     command,
                     access: Access::default(),
                     response,
@@ -918,7 +1219,11 @@ mod tests {
                 })
                 .unwrap();
         };
-        let publish = |payload| Action::Publish(channel.clone(), vec![Bytes::from_static(payload)]);
+        let publish = |payload| Action::Publish {
+            kind: crate::command::pubsub::Kind::Channel,
+            channel: channel.clone(),
+            messages: vec![Bytes::from_static(payload)],
+        };
         let exec = Job::Exec(Batch {
             commands: vec![
                 crate::transaction::Queued::Data(data(&["SET", "gate", "exec"])),
@@ -1008,7 +1313,7 @@ mod tests {
             Duration::from_secs(60),
             WORK_BUDGET,
             &MetricsRecorderHelper::noop(),
-            0,
+            EngineOptions::default(),
         );
         let pop_engine = engine.clone();
         let pop = tokio::spawn(async move { pop_engine.execute(data(&["LPOP", "list"]), 1).await });
@@ -1083,7 +1388,7 @@ mod tests {
             Duration::from_secs(60),
             WORK_BUDGET,
             &MetricsRecorderHelper::noop(),
-            0,
+            EngineOptions::default(),
         );
         let DataCommand::Blocking(command) = data(&["BLPOP", "list", "0"]) else {
             unreachable!()
@@ -1093,6 +1398,7 @@ mod tests {
             .queue
             .send(Request {
                 admitted: Instant::now(),
+                client_write: ClientWrite::default(),
                 command: Job::Wait {
                     client: 1,
                     command,
@@ -1202,7 +1508,10 @@ mod tests {
             Duration::from_secs(60),
             WORK_BUDGET,
             &MetricsRecorderHelper::new(recorder.clone(), MetricLevel::Info),
-            slots,
+            EngineOptions {
+                point_read_slots: slots,
+                ..Default::default()
+            },
         );
         let mut pending = Vec::new();
         for (args, expected) in [
@@ -1222,6 +1531,7 @@ mod tests {
                 .queue
                 .send(Request {
                     admitted: Instant::now(),
+                    client_write: ClientWrite::default(),
                     command: data(args).into(),
                     access: Access::default(),
                     response,
@@ -1353,7 +1663,7 @@ mod tests {
             Duration::from_secs(60),
             Duration::from_millis(100),
             &MetricsRecorderHelper::noop(),
-            0,
+            EngineOptions::default(),
         );
         assert_eq!(
             engine.execute(data(&["SET", "applied", "v"]), 80).await,

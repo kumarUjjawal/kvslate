@@ -1,0 +1,15 @@
+[Unit]
+Description=Kvslate standby writer supervisor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=kvslate-controller
+ExecStart=/usr/local/bin/kvslate-supervisor run /etc/kvslate/failover.json
+Restart=on-failure
+RestartSec=2s
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes

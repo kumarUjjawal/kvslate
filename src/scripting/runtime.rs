@@ -10,17 +10,16 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::resp::{MAX_ARGS, MAX_FRAME, Protocol, Reply};
 
-use super::{Control, digest, replies};
+use super::{COMMAND_LIMIT, Control, MAX_COMMANDS, digest, replies};
 
 pub(super) const MAX_SOURCE: usize = 128 * 1024;
 const MEMORY: usize = 4 * 1024 * 1024;
 const INSTRUCTIONS: u32 = 200_000;
 const HOOK_INTERVAL: u32 = 100;
-const COMMANDS: u32 = 32;
 
 pub(super) struct Call {
     pub(super) args: Vec<Bytes>,
-    pub(super) reply: oneshot::Sender<Reply>,
+    pub(super) reply: oneshot::Sender<std::result::Result<Reply, &'static str>>,
 }
 
 pub(super) struct Runtime {
@@ -31,6 +30,33 @@ pub(super) struct Runtime {
 
 pub(super) fn error(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
+}
+
+fn plain_find(
+    _: &Lua,
+    (haystack, needle, start, plain): (mlua::String, mlua::String, Option<i64>, Value),
+) -> Result<MultiValue> {
+    if !matches!(plain, Value::Boolean(true)) {
+        return Err(error("script string.find requires plain=true"));
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let start = match start.unwrap_or(1) {
+        offset if offset < 0 => haystack.len() as i64 + offset + 1,
+        offset => offset,
+    };
+    let offset = (start.max(1) - 1) as usize;
+    let Some(position) = haystack
+        .get(offset..)
+        .and_then(|tail| memchr::memmem::find(tail, &needle))
+    else {
+        return Ok(MultiValue::from_vec(vec![Value::Nil]));
+    };
+    let found = (offset + position) as i64;
+    Ok(MultiValue::from_vec(vec![
+        Value::Integer(found + 1),
+        Value::Integer(found + needle.len() as i64),
+    ]))
 }
 
 impl Runtime {
@@ -61,16 +87,20 @@ impl Runtime {
         for name in ["dump", "gfind", "gmatch", "gsub", "match"] {
             string.raw_set(name, Value::Nil)?;
         }
+        string.raw_set("find", lua.create_function(plain_find)?)?;
         let table: mlua::Table = globals.raw_get("table")?;
         table.raw_set("foreach", Value::Nil)?;
         table.raw_set("foreachi", Value::Nil)?;
         lua.load(r#"
             local raw_next, raw_tostring = next, tostring
             local kind, sort, get, raise = type, table.sort, rawget, error
-            local raw_find = string.find
-            string.find = function(s, needle, start, plain)
-                if plain ~= true then raise("script string.find requires plain=true", 2) end
-                return raw_find(s, needle, start, true)
+            local rep = string.rep
+            string.rep = function(s,n)
+                if s == "" and kind(n) == "number" then return "" end
+                return rep(s,n)
+            end
+            table.sort = function(t, compare)
+                return sort(t, compare or function(a,b) return a < b end)
             end
             local function check_key(key)
                 local t = kind(key)
@@ -278,15 +308,16 @@ impl Runtime {
     }
 
     pub(super) fn install_bridge(&self, calls: mpsc::Sender<Call>) -> Result<()> {
+        self.protocol.set(Protocol::Resp2);
         let protocol = self.protocol.clone();
         let failure = self.failure.clone();
-        let count = Cell::new(0);
+        let attempts = Cell::new(0);
         let invoke = self.lua.create_function(move |lua, values: MultiValue| {
-            if count.get() == COMMANDS {
-                failure.set(Some("Kvslate script command limit exceeded"));
-                return Err(error("Kvslate script command limit exceeded"));
+            if attempts.get() == MAX_COMMANDS {
+                failure.set(Some(COMMAND_LIMIT));
+                return Err(error(COMMAND_LIMIT));
             }
-            count.set(count.get() + 1);
+            attempts.set(attempts.get() + 1);
             let run = || -> Result<Reply> {
                 if values.len() > MAX_ARGS {
                     return Ok(Reply::error(
@@ -320,9 +351,16 @@ impl Runtime {
                 calls
                     .blocking_send(Call { args, reply })
                     .map_err(|_| error("script execution closed"))?;
-                receiver
+                match receiver
                     .blocking_recv()
-                    .map_err(|_| error("script execution closed"))
+                    .map_err(|_| error("script execution closed"))?
+                {
+                    Ok(reply) => Ok(reply),
+                    Err(limit) => {
+                        failure.set(Some(limit));
+                        Err(error(limit))
+                    }
+                }
             };
             let command_reply = run()?;
             let success = !matches!(&command_reply, Reply::Error(_));
@@ -346,9 +384,14 @@ impl Runtime {
 
     pub(super) fn run(&self, function: Function, args: impl mlua::IntoLuaMulti) -> Result<Reply> {
         let result = function.call::<Value>(args);
-        if let Some(message) = self.failure.get() {
-            return Err(error(message));
-        }
+        self.check()?;
         replies::from_lua(result?, self.protocol.get())
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        match self.failure.get() {
+            Some(message) => Err(error(message)),
+            None => Ok(()),
+        }
     }
 }

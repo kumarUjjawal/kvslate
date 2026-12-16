@@ -1,7 +1,66 @@
 # Lua scripting
 
-- `EVAL`, `EVALSHA`, `EVAL_RO`, and `EVALSHA_RO` accept a script or SHA-1 digest, a key count, declared keys, and arguments.
-- `SCRIPT LOAD`, `EXISTS`, `FLUSH [SYNC|ASYNC]`, and `KILL` manage a volatile cache shared across databases in the same namespace. The server retains up to 128 cached sources or 4 MiB. KILL can interrupt an active script before its first write command.
-- Scripts run in one ordered transaction. Successful writes before a runtime error or a later limit remain visible together. The reply waits for WAL durability.
-- Limits per execution are 128 KiB of source, 200,000 Lua instructions, 4 MiB of Lua memory, a 2 MiB reply, 32 keys, and 32 Redis calls. Every nested command uses the server's normal command limits.
-- Compared with Redis, all accessed keys must be declared. The sandbox rejects blocking, admin, Pub/Sub, cursor, and recursive commands, along with random key commands and commands that derive undeclared keys. It exposes a subset of Lua 5.1 libraries with plain string search, sorted scalar-key table iteration, and no file, OS, or debug access. `TIME` uses the transaction clock at millisecond precision. `math.random` starts from the same seed on every invocation.
+## Script commands
+
+| Commands | Options and replies |
+| --- | --- |
+| `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` | Accept a script or a SHA-1 digest, a key count, declared keys, and arguments. |
+| `SCRIPT LOAD`, `EXISTS`, `FLUSH [SYNC\|ASYNC]` | Manage the script cache. |
+| `SCRIPT KILL` | Cancels an active script before its first write command. |
+
+In this table, `EXISTS` and `FLUSH` are forms of `SCRIPT`.
+The script cache is volatile. It holds up to 128 sources or 4 MiB.
+
+## Function commands
+
+| Commands | Options and replies |
+| --- | --- |
+| `FCALL`, `FCALL_RO` | Take a function name, a key count, declared keys, and arguments. `FCALL_RO` requires the `no-writes` flag. |
+| `FUNCTION LOAD [REPLACE]`, `DELETE`, `LIST [LIBRARYNAME pattern] [WITHCODE]`, `FLUSH [SYNC\|ASYNC]` | Manage durable libraries. |
+| `DUMP`, `RESTORE [APPEND\|REPLACE\|FLUSH]` | Exchange Redis 7.x function payloads. |
+| `STATS` | Returns the counts of loaded libraries and loaded functions. |
+| `KILL` | Cancels an active function before its first write command. |
+
+In this table, each form after `FUNCTION LOAD [REPLACE]` is a form of `FUNCTION`.
+
+## Execution rules
+
+A namespace shares its script cache and its function libraries across its logical databases.
+A script or a function runs in one ordered transaction.
+If a Lua error or a limit stops an invocation, the earlier successful writes stay visible together.
+Replies wait for WAL durability.
+
+## Limits
+
+Each invocation has these limits.
+
+| Item | Limit |
+| --- | --- |
+| Source | 128 KiB |
+| Lua instructions | 200,000 |
+| Lua memory | 4 MiB |
+| Reply | 2 MiB |
+| Declared keys | 32 |
+
+A direct invocation has a limit of 32 nested calls and 1 MiB of nested arguments.
+All the invocations in one `EXEC` share this limit.
+
+Each namespace can store 16 libraries, 64 functions, and 512 KiB of library source.
+
+## Differences from Redis
+
+Kvslate requires declared keys. Kvslate rejects these commands:
+
+- Blocking commands
+- Admin commands
+- Pub/Sub commands
+- Cursor commands
+- Recursive commands
+- Random key commands
+- Commands that derive undeclared keys.
+
+Lua 5.1 runs with a subset of libraries. It uses plain string search.
+`TIME` uses the transaction clock at millisecond precision.
+Each invocation starts from the same random seed and a fresh Lua state.
+
+If state must survive function calls, store the state in keys.

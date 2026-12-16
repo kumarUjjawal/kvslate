@@ -55,9 +55,23 @@ jobs:
         env:
           PYTHONPATH: scripts
         run: |
-          for family in sets lists zsets keys json streams stream_groups bloom sortedint tdigest timeseries pubsub scripting; do
+          for family in sets lists zsets keys json streams stream_groups bloom sortedint tdigest timeseries pubsub scripting search cluster cluster_move cluster_live adminops; do
             python3 -m "wire_checks.$family"
           done
+      - name: Change capture and recovery
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python3 -m wire_checks.changes
+          KVSLATE_PARITY_CAPTURE=1 python3 scripts/qualification-check.py
+      - name: Replication wire checks
+        env:
+          PYTHONPATH: scripts
+        run: python3 -m wire_checks.replication
+      - name: Standalone failover
+        env:
+          PYTHONPATH: scripts
+        run: python3 -m wire_checks.failover
       - run: python3 scripts/qualification-check.py
       - run: python3 scripts/tls-check.py
       - run: python3 scripts/backup-check.py

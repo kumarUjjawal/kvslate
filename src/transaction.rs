@@ -21,7 +21,12 @@ pub(crate) enum Queued {
     Immediate(Reply),
     Select(u64),
     Time,
-    Command(crate::command::connection::CommandQuery),
+    BgSave,
+    LastSave,
+    Command(
+        crate::command::connection::CommandQuery,
+        crate::command::connection::RegistryMode,
+    ),
 }
 
 pub(crate) struct Batch {
@@ -82,6 +87,12 @@ impl Watches {
         Ok(watches)
     }
 
+    pub(crate) fn invalidate(&self) {
+        for revision in self.0.values().filter_map(Weak::upgrade) {
+            revision.writes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn record(&self, changes: RootChanges) {
         for (key, expiration) in changes {
             if let Some(revision) = self.0.get(&key).and_then(Weak::upgrade) {
@@ -127,8 +138,11 @@ pub(crate) async fn evaluate(
     let mut items = Vec::with_capacity(batch.commands.len());
     let mut size = 16;
     let mut effects = Effects::from(Reply::NullArray);
+    // The engine commits all resolved writes together, including changes staged
+    // by scripts. Discarding this transaction also discards its capture record.
     // A discarded EXEC must leave the input cursor usable and publish no new cursors.
     let mut staged_cursors = None;
+    let mut script_budget = crate::scripting::Budget::default();
     for command in batch.commands {
         let mut command_effects = match command {
             Queued::Data(command) => {
@@ -151,7 +165,7 @@ pub(crate) async fn evaluate(
                     ..scope
                 };
                 scripting
-                    .evaluate(txn, scope, pubsub.1, request, now)
+                    .evaluate(txn, scope, pubsub.1, request, now, &mut script_budget)
                     .await?
             }
             Queued::Scan(scan) => staged_cursors
@@ -167,8 +181,11 @@ pub(crate) async fn evaluate(
                 }
                 Reply::Simple("OK").into()
             }
+            Queued::BgSave | Queued::LastSave => {
+                unreachable!("engine resolves administration replies")
+            }
             Queued::Time => crate::command::connection::time().into(),
-            Queued::Command(query) => query.reply().into(),
+            Queued::Command(query, mode) => query.reply(mode).into(),
         };
         let reply = command_effects.reply;
         size += reply.encoded_upper_bound();

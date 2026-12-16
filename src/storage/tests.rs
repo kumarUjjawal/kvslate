@@ -306,7 +306,7 @@ async fn reclamation_soak_catches_up() {
         Duration::from_millis(10),
         BUDGET,
         &slatedb_common::metrics::MetricsRecorderHelper::noop(),
-        0,
+        crate::server::EngineOptions::default(),
     );
     let key = Bytes::from_static(KEY);
     let mut peak_jobs = 0;

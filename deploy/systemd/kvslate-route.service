@@ -1,0 +1,16 @@
+[Unit]
+Description=Kvslate stable TCP route
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=kvslate-controller
+ExecStart=/usr/local/bin/kvslate-supervisor route /etc/kvslate/failover.json
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=4096
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes

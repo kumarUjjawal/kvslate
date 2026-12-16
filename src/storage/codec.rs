@@ -27,6 +27,8 @@ pub(super) const MAX_VALUE: usize = crate::resp::MAX_FRAME;
 // Namespace credentials            —           11         Active
 // Hash field deadlines             2           12         Active (optional hash payload)
 // Stream consumer groups           —           13         Active (generation-scoped rows)
+// Function catalogs                —           14         Active
+// Change capture                   —           15         Active
 //
 // Formats are store-wide gates, not record tags. The integrator must preserve
 // every enabled layout on open and record it atomically with the first write.
@@ -51,6 +53,7 @@ const TIMESERIES: u8 = 11;
 pub(super) const TIMESERIES_FORMAT: u8 = 8;
 pub(super) const HASH_FIELD_FORMAT: u8 = 12;
 pub(crate) const STREAM_GROUPS_FORMAT: u8 = 13;
+pub(super) const FUNCTION_FORMAT: u8 = 14;
 pub(crate) const MAX_HASH_DEADLINES: usize = 512;
 pub(crate) const MAX_TIMED_HASH_FIELDS: u64 = 4096;
 pub(crate) type HashDeadlines = BTreeMap<i64, u64>;
@@ -371,7 +374,7 @@ pub(super) fn append_component(out: &mut Vec<u8>, component: &[u8]) {
     out.extend_from_slice(&[0, 0]);
 }
 
-pub(super) const ROOT: u8 = 0x10;
+pub(crate) const ROOT: u8 = 0x10;
 
 pub(crate) fn row_prefix(tag: u8, epoch: u64) -> Vec<u8> {
     let mut out = vec![tag];
@@ -399,6 +402,35 @@ fn decode_epoch(bytes: &[u8]) -> Result<(u64, &[u8]), StorageError> {
             Ok((epoch, &rest[8..]))
         }
         _ => Err(StorageError::Format),
+    }
+}
+
+pub(crate) fn change_root_key(row: &[u8]) -> Result<Option<(u64, Bytes)>, StorageError> {
+    let Some(encoded) = row.strip_prefix(&[ROOT]) else {
+        return Ok(None);
+    };
+    let (epoch, encoded) = decode_epoch(encoded)?;
+    let (key, suffix) = decode_component(encoded)?;
+    if !suffix.is_empty() {
+        return Err(StorageError::Format);
+    }
+    Ok(Some((epoch, key.into())))
+}
+
+pub(super) fn change_slot_key(row: &[u8]) -> Result<Option<Bytes>, StorageError> {
+    match row.first().copied() {
+        Some(ROOT) => Ok(change_root_key(row)?
+            .filter(|(epoch, _)| *epoch == 0)
+            .map(|(_, key)| key)),
+        Some(FIELD | FIELD_DEADLINE) => {
+            let (epoch, suffix) = decode_epoch(&row[1..])?;
+            let (key, tail) = decode_component(suffix)?;
+            if tail.len() < 8 {
+                return Err(StorageError::Format);
+            }
+            Ok((epoch == 0).then(|| key.into()))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -513,7 +545,7 @@ fn decode_deadline_prefix(tag: u8, bytes: &[u8]) -> Result<(u64, i64, &[u8]), St
 
 pub(super) const GENERATION: [u8; 4] = [1, 1, 0, 0];
 pub(crate) const FIELD: u8 = 0x20;
-const FIELD_DEADLINE: u8 = 0x21;
+pub(super) const FIELD_DEADLINE: u8 = 0x21;
 pub(crate) const RETIRED: u8 = 0x40;
 
 pub(crate) fn collection_key(tag: u8, epoch: u64, key: &[u8], generation: u64) -> Vec<u8> {
@@ -550,7 +582,7 @@ pub(crate) fn retired_key(bytes: &[u8]) -> Result<(u64, Vec<u8>, u64), StorageEr
     Ok((epoch, key, generation))
 }
 
-pub(super) fn read_u64(bytes: &[u8]) -> Result<u64, StorageError> {
+pub(crate) fn read_u64(bytes: &[u8]) -> Result<u64, StorageError> {
     Ok(u64::from_be_bytes(
         bytes.try_into().map_err(|_| StorageError::Format)?,
     ))

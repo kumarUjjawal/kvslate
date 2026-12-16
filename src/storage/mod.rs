@@ -2,14 +2,20 @@
 mod tests;
 
 pub(crate) mod codec;
+mod slot_image;
+pub(crate) use slot_image::{
+    ImageError as SlotImageError, LiveImageError, live_image, patch_image,
+};
 
 use bytes::Bytes;
+
+use crate::changes::{self, Effects as ChangeEffects};
 use slatedb::config::{PutOptions, ReadOptions, ScanOptions, TracingOptions, Ttl};
 use slatedb::{Db, DbSnapshot, DbTransaction, IsolationLevel};
 use std::collections::HashMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 pub(crate) use codec::{HashDeadlines, Root, Value, live_hash_count, update_hash_deadline};
@@ -24,6 +30,7 @@ const EPOCH_POINTER: [u8; 2] = [1, 0x11];
 const RETIRED_EPOCH: [u8; 2] = [1, 0x12];
 
 const NAMESPACES: [u8; 2] = [1, 0x13];
+const FUNCTION_CATALOG: [u8; 2] = [1, 0x14];
 
 pub(crate) const NAMESPACE_LIMIT: usize = 128;
 pub(crate) const NAMESPACE_NAME_LIMIT: usize = 128;
@@ -98,6 +105,13 @@ pub(crate) fn known_format(marker: &[u8]) -> bool {
                         | NAMESPACE_FORMAT
                         | codec::HASH_FIELD_FORMAT
                         | STREAM_GROUPS_FORMAT
+                        | codec::FUNCTION_FORMAT
+                        | changes::FORMAT_ID
+                        | crate::replication::FORMAT_ID
+                        | crate::search::FORMAT_ID
+                        | crate::cluster::FORMAT_ID
+                        | crate::cluster::TRANSFER_FORMAT_ID
+                        | crate::cluster::LIVE_TRANSFER_FORMAT_ID
                 )
             })
             && marker.windows(2).all(|pair| pair[0] < pair[1]))
@@ -111,6 +125,8 @@ pub(crate) enum StorageError {
     Durability(#[from] crate::DurabilityError),
     #[error("unknown or invalid Kvslate storage format")]
     Format,
+    #[error("replica transaction attempted to mutate application rows")]
+    ReadOnly,
 }
 
 pub(crate) async fn initialize(db: &Db, budget: Duration) -> Result<(), StorageError> {
@@ -191,27 +207,61 @@ fn decode_root(row: Option<Bytes>) -> Result<Option<Root>, StorageError> {
 
 pub(crate) struct Txn {
     inner: DbTransaction,
+    captured: Option<Mutex<ChangeEffects>>,
+    read_only: bool,
+    slot_index: bool,
+    cluster_script_rejected: std::sync::atomic::AtomicBool,
     changes: Mutex<RootChanges>,
     epoch: AtomicU64,
     new_default_epoch: Mutex<Option<u64>>,
     epoch_format: std::sync::atomic::AtomicBool,
     retired: Mutex<Vec<u64>>,
     ttl_rewrite_bytes: AtomicU64,
-    required_formats: AtomicU16,
+    required_formats: AtomicU32,
+    search_writes: OnceLock<Box<Mutex<crate::search::Writes>>>,
 }
 
 impl Txn {
     pub(crate) fn begin(db: &Db) -> Result<Self, StorageError> {
+        Self::begin_capturing(db, false)
+    }
+
+    pub(crate) fn begin_capturing(db: &Db, enabled: bool) -> Result<Self, StorageError> {
         Ok(Self {
             inner: db.begin(IsolationLevel::Snapshot)?,
+            captured: enabled.then(Mutex::default),
+            read_only: false,
+            slot_index: false,
+            cluster_script_rejected: Default::default(),
             changes: Mutex::default(),
             epoch: AtomicU64::default(),
             new_default_epoch: Mutex::default(),
             epoch_format: std::sync::atomic::AtomicBool::default(),
             retired: Mutex::default(),
             ttl_rewrite_bytes: AtomicU64::default(),
-            required_formats: AtomicU16::default(),
+            required_formats: AtomicU32::default(),
+            search_writes: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn begin_read_only(db: &Db) -> Result<Self, StorageError> {
+        let mut txn = Self::begin(db)?;
+        txn.read_only = true;
+        Ok(txn)
+    }
+
+    pub(crate) fn enable_slot_index(&mut self) {
+        self.slot_index = true;
+    }
+
+    pub(crate) fn reject_cluster_script_key(&self) {
+        if self.slot_index {
+            self.cluster_script_rejected.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn cluster_script_rejected(&self) -> bool {
+        self.slot_index && self.cluster_script_rejected.load(Ordering::Relaxed)
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -237,17 +287,54 @@ impl Txn {
         *self.new_default_epoch.lock().unwrap()
     }
 
-    pub(crate) async fn read_format(&self) -> Result<(), StorageError> {
-        if self
-            .inner
-            .get(FORMAT)
-            .await?
-            .as_deref()
-            .is_some_and(|marker| marker.contains(&EPOCH_FORMAT))
-        {
-            self.epoch_format.store(true, Ordering::Relaxed);
-        }
-        Ok(())
+    pub(crate) fn attach_search(&self, writes: crate::search::Writes) {
+        self.search_writes
+            .get_or_init(|| Box::new(Mutex::new(writes)));
+    }
+
+    pub(crate) fn search_activated(&self) -> bool {
+        self.required_formats.load(Ordering::Relaxed) & (1 << crate::search::FORMAT_ID) != 0
+    }
+
+    pub(crate) async fn search_get(&self, key: Vec<u8>) -> Result<Option<Bytes>, StorageError> {
+        Ok(self.inner.get(key).await?)
+    }
+
+    pub(crate) async fn search_scan(
+        &self,
+        prefix: &[u8],
+    ) -> Result<crate::search::Scan, StorageError> {
+        Ok(crate::search::Scan {
+            iterator: self.inner.scan_prefix(prefix, ..).await?,
+            prefix_len: prefix.len(),
+        })
+    }
+
+    pub(crate) async fn search_root_exists(
+        &self,
+        epoch: u64,
+        key: &[u8],
+    ) -> Result<bool, StorageError> {
+        Ok(self.inner.get(codec::root_key(epoch, key)).await?.is_some())
+    }
+
+    pub(crate) fn search_put(
+        &self,
+        key: Vec<u8>,
+        value: impl Into<Bytes>,
+    ) -> Result<(), StorageError> {
+        self.put(key, value)
+    }
+
+    pub(crate) fn search_delete(&self, key: Vec<u8>) -> Result<(), StorageError> {
+        self.delete(key)
+    }
+
+    pub(crate) async fn read_format(&self) -> Result<bool, StorageError> {
+        let marker = self.inner.get(FORMAT).await?.unwrap_or_default();
+        self.epoch_format
+            .store(marker.contains(&EPOCH_FORMAT), Ordering::Relaxed);
+        Ok(marker.contains(&crate::search::FORMAT_ID))
     }
 
     pub(crate) fn epoch_format(&self) -> bool {
@@ -296,6 +383,12 @@ impl Txn {
             epoch_record(EPOCH_POINTER, namespace),
             next.to_be_bytes().to_vec(),
         )?;
+        if let Some(writes) = self.search_writes.get() {
+            writes
+                .lock()
+                .unwrap()
+                .rotate(self, namespace, previous, Some(next))?;
+        }
         if namespace == 0 {
             *self.new_default_epoch.lock().unwrap() = Some(next);
         }
@@ -338,9 +431,38 @@ impl Txn {
 
     pub(crate) async fn delete_namespace(&self, id: u64) -> Result<(), StorageError> {
         let epoch = self.resolve_epoch(id).await?;
-        self.inner.delete(epoch_record(NAMESPACES, id))?;
-        self.inner.delete(epoch_record(EPOCH_POINTER, id))?;
+        if let Some(writes) = self.search_writes.get() {
+            writes.lock().unwrap().rotate(self, id, epoch, None)?;
+        }
+        self.delete(epoch_record(NAMESPACES, id))?;
+        self.delete(epoch_record(FUNCTION_CATALOG, id))?;
+        self.delete(epoch_record(EPOCH_POINTER, id))?;
         self.put(epoch_record(RETIRED_EPOCH, epoch), Bytes::new())
+    }
+
+    pub(crate) async fn function_catalog(
+        &self,
+        namespace: u64,
+    ) -> Result<Option<Bytes>, StorageError> {
+        Ok(self
+            .inner
+            .get(epoch_record(FUNCTION_CATALOG, namespace))
+            .await?)
+    }
+
+    pub(crate) fn put_function_catalog(
+        &self,
+        namespace: u64,
+        record: Option<Bytes>,
+    ) -> Result<(), StorageError> {
+        let key = epoch_record(FUNCTION_CATALOG, namespace);
+        if let Some(record) = record {
+            self.require_format(codec::FUNCTION_FORMAT);
+            self.put(key, record)
+        } else {
+            self.delete(key)?;
+            Ok(())
+        }
     }
 
     pub(crate) async fn get_root(&self, key: &[u8]) -> Result<Option<Root>, StorageError> {
@@ -424,7 +546,7 @@ impl Txn {
         let new_expiry = next.and_then(expiry);
         if old_expiry != new_expiry {
             if let Some((deadline, _)) = old_expiry {
-                self.inner.delete(codec::expiry_key(epoch, deadline, key))?;
+                self.delete(codec::expiry_key(epoch, deadline, key))?;
             }
             if let Some((deadline, generation)) = new_expiry {
                 self.put(
@@ -448,6 +570,24 @@ impl Txn {
         if notify {
             self.mark_changed_at(epoch, key);
         }
+        if previous.is_some() != next.is_some()
+            && let Some(writes) = self.search_writes.get()
+        {
+            writes
+                .lock()
+                .unwrap()
+                .root(self, epoch, key, next.is_some())?;
+        }
+        if self.slot_index {
+            debug_assert_eq!(epoch, 0);
+            let mut index = slot_prefix(crate::cluster::slot(key));
+            codec::append_component(&mut index, key);
+            if let Some(root) = next {
+                self.put(index, slot_deadline(root))?;
+            } else {
+                self.delete(index)?;
+            }
+        }
         let row = codec::root_key(epoch, key);
         if let Some(root) = next {
             let format = root.value.required_format();
@@ -457,7 +597,7 @@ impl Txn {
             }
             self.put(row, root.encode())?;
         } else {
-            self.inner.delete(row)?;
+            self.delete(row)?;
         }
         Ok(())
     }
@@ -465,6 +605,9 @@ impl Txn {
     /// Rewrite a live inline root's internal representation, preserving its format,
     /// deadline, and WATCH revision. Callers must have loaded it in this transaction.
     pub(crate) fn rewrite_root(&self, key: &[u8], root: &Root) -> Result<(), StorageError> {
+        if self.read_only {
+            return Ok(());
+        }
         self.put(codec::root_key(self.epoch(), key), root.encode())
     }
 
@@ -499,7 +642,7 @@ impl Txn {
                     .unwrap()
                     .insert((epoch, key.into()), true);
             } else {
-                self.inner.delete(&row.key)?;
+                self.delete(&row.key)?;
             }
         }
         let fields = self.sweep_expired_fields(now, limit).await?;
@@ -554,7 +697,7 @@ impl Txn {
                     Some(entry.deadline),
                     None,
                 )?;
-                self.inner.delete(codec::field_key(
+                self.delete(codec::field_key(
                     entry.epoch,
                     &entry.key,
                     *generation,
@@ -565,7 +708,7 @@ impl Txn {
                 // WATCH records the first deadline that was live at registration.
                 self.write_root_at(entry.epoch, &entry.key, previous.as_ref(), root, false)?;
             } else {
-                self.inner.delete(&row.key)?;
+                self.delete(&row.key)?;
             }
         }
         Ok(page)
@@ -674,8 +817,7 @@ impl Txn {
             return Ok(());
         }
         if let Some(old) = old {
-            self.inner
-                .delete(codec::field_expiry_key(epoch, old, key, generation, field))?;
+            self.delete(codec::field_expiry_key(epoch, old, key, generation, field))?;
         }
         let row = codec::field_deadline_key(epoch, key, generation, field);
         if let Some(new) = new {
@@ -685,7 +827,7 @@ impl Txn {
                 Bytes::new(),
             )?;
         } else {
-            self.inner.delete(row)?;
+            self.delete(row)?;
         }
         Ok(())
     }
@@ -709,9 +851,7 @@ impl Txn {
         generation: u64,
         field: &[u8],
     ) -> Result<(), StorageError> {
-        Ok(self
-            .inner
-            .delete(codec::field_key(self.epoch(), key, generation, field))?)
+        self.delete(codec::field_key(self.epoch(), key, generation, field))
     }
 
     pub(crate) async fn scan_fields(
@@ -722,6 +862,56 @@ impl Txn {
         let prefix = codec::collection_key(codec::FIELD, self.epoch(), key, generation);
         let iter = self.inner.scan_prefix(&prefix, ..).await?;
         Ok(FieldScan { iter, prefix })
+    }
+
+    pub(crate) async fn slot_keys(
+        &self,
+        slot: u16,
+        count: Option<usize>,
+        now: i64,
+    ) -> Result<crate::resp::Reply, StorageError> {
+        use crate::resp::{MAX_REPLY, Reply};
+        const ROW_LIMIT: usize = 4096;
+        let mut keys = Vec::new();
+        if count == Some(0) {
+            return Ok(Reply::Array(keys));
+        }
+        let mut scan = self.scan_components(slot_prefix(slot), None).await?;
+        let mut live = 0;
+        let mut bytes = 16;
+        let mut scanned_bytes = 0;
+        for row in 0..=ROW_LIMIT {
+            let Some((key, encoded, deadline)) = scan.next().await? else {
+                return Ok(match count {
+                    Some(_) => Reply::Array(keys),
+                    None => Reply::Integer(live),
+                });
+            };
+            scanned_bytes += encoded.len() + deadline.len() + 3;
+            if row == ROW_LIMIT || scanned_bytes > MAX_REPLY {
+                break;
+            }
+            let visible = match deadline.as_ref() {
+                [] => true,
+                value => {
+                    now <= i64::from_be_bytes(value.try_into().map_err(|_| StorageError::Format)?)
+                }
+            };
+            if visible {
+                live += 1;
+                if let Some(count) = count {
+                    bytes += key.len() + 16;
+                    if bytes > MAX_REPLY {
+                        return Ok(crate::keyspace::reply_limit());
+                    }
+                    keys.push(Reply::bulk(key));
+                    if keys.len() == count {
+                        return Ok(Reply::Array(keys));
+                    }
+                }
+            }
+        }
+        Ok(Reply::error("ERR Kvslate slot scan work limit"))
     }
 
     pub(crate) async fn scan_roots(
@@ -957,7 +1147,7 @@ impl Txn {
         let mut last = Vec::new();
         while page.rows < limit as u64 {
             let Some(row) = fields.next().await? else {
-                self.inner.delete(&job.key)?;
+                self.delete(&job.key)?;
                 page.completed_generation = Some(generation);
                 return Ok(page);
             };
@@ -974,7 +1164,7 @@ impl Txn {
                     epoch, &key, generation, &field, deadline, None,
                 )?;
             }
-            self.inner.delete(&row.key)?;
+            self.delete(&row.key)?;
             last.clear();
             last.extend_from_slice(&row.key);
             page.bytes += (row.key.len() + row.value.len()) as u64;
@@ -1001,7 +1191,7 @@ impl Txn {
         let mut page = ReclaimPage::default();
         while page.rows < limit as u64 && page.bytes < crate::resp::MAX_REPLY as u64 {
             let Some((key, suffix, value)) = rows.next().await? else {
-                self.inner.delete(&job.key)?;
+                self.delete(&job.key)?;
                 page.completed_epoch = true;
                 break;
             };
@@ -1012,12 +1202,82 @@ impl Txn {
         Ok(page)
     }
 
-    fn put(&self, key: impl AsRef<[u8]>, value: impl Into<Bytes>) -> Result<(), StorageError> {
+    pub(crate) fn raw(&self) -> &DbTransaction {
+        &self.inner
+    }
+
+    pub(crate) fn put_cluster_record(&self, key: &[u8], value: Bytes) -> Result<(), StorageError> {
         Ok(self.inner.put_bytes_with_options(
-            Bytes::copy_from_slice(key.as_ref()),
-            value.into(),
+            Bytes::copy_from_slice(key),
+            value,
             &PutOptions { ttl: Ttl::NoExpiry },
         )?)
+    }
+
+    pub(crate) fn delete_cluster_record(&self, key: &[u8]) -> Result<(), StorageError> {
+        Ok(self.inner.delete(key)?)
+    }
+
+    pub(crate) fn raw_put(&self, key: impl AsRef<[u8]>, value: Bytes) -> Result<(), StorageError> {
+        self.put(key, value)
+    }
+
+    pub(crate) fn raw_delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.delete(key)
+    }
+
+    fn put(&self, key: impl AsRef<[u8]>, value: impl Into<Bytes>) -> Result<(), StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        let key = Bytes::copy_from_slice(key.as_ref());
+        let value = value.into();
+        if let Some(effects) = &self.captured {
+            effects
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Some(value.clone()));
+        }
+        Ok(self
+            .inner
+            .put_bytes_with_options(key, value, &PutOptions { ttl: Ttl::NoExpiry })?)
+    }
+
+    fn delete(&self, key: impl AsRef<[u8]>) -> Result<(), StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        if let Some(effects) = &self.captured {
+            effects
+                .lock()
+                .unwrap()
+                .insert(Bytes::copy_from_slice(key.as_ref()), None);
+        }
+        Ok(self.inner.delete(key)?)
+    }
+
+    pub(crate) async fn configure_capture(&self, enabled: bool) -> Result<bool, StorageError> {
+        let configured = changes::configure(&self.inner, enabled).await?;
+        if enabled {
+            self.require_format(changes::FORMAT_ID);
+        }
+        Ok(configured)
+    }
+
+    pub(crate) async fn trim_capture(
+        &self,
+        now: i64,
+        keep_window: bool,
+    ) -> Result<(), StorageError> {
+        changes::trim(&self.inner, now, keep_window).await
+    }
+
+    pub(crate) async fn change_diagnostic(
+        &self,
+        request: changes::Request,
+        now: i64,
+    ) -> Result<crate::resp::Reply, StorageError> {
+        changes::diagnostic(&self.inner, request, now).await
     }
 
     pub(crate) fn mark_changed(&self, key: &[u8]) {
@@ -1049,7 +1309,7 @@ impl Txn {
             let marker = self.inner.get(FORMAT).await?;
             let active = match marker.as_deref() {
                 Some(marker) if known_format(marker) => {
-                    marker.iter().fold(0u16, |bits, id| bits | (1 << id))
+                    marker.iter().fold(0u32, |bits, id| bits | (1 << id))
                 }
                 None => 0,
                 _ => return Err(StorageError::Format),
@@ -1057,7 +1317,7 @@ impl Txn {
             // Any later layout also supports baseline collections. All other
             // activated IDs must be preserved in order-independent upgrades.
             let combined = requested | active;
-            let mut markers = (if combined >= 1 << 3 { 3 } else { 2 }..u16::BITS as u8)
+            let mut markers = (if combined >= 1 << 3 { 3 } else { 2 }..u32::BITS as u8)
                 .filter(|id| combined & (1 << id) != 0)
                 .collect::<Vec<_>>();
             // Preserve the JSON/epoch pair written by the first JSON release.
@@ -1072,14 +1332,54 @@ impl Txn {
     }
 
     pub(crate) async fn commit(self) -> Result<u64, StorageError> {
+        self.commit_at(0).await
+    }
+
+    pub(crate) async fn commit_at(self, now: i64) -> Result<u64, StorageError> {
+        Ok(self.commit_with_position(now).await?.0)
+    }
+
+    pub(crate) async fn commit_with_position(
+        mut self,
+        now: i64,
+    ) -> Result<(u64, Option<changes::Position>), StorageError> {
         self.stage_required_formats().await?;
+        let position = if let Some(effects) = self.captured.take() {
+            changes::append(&self.inner, effects.into_inner().unwrap(), now).await?
+        } else {
+            None
+        };
         let snapshot = self.inner.seqnum();
-        Ok(self
+        let sequence = self
             .inner
             .commit()
             .await?
-            .map_or(snapshot, |handle| handle.seqnum()))
+            .map_or(snapshot, |commit| commit.seqnum());
+        Ok((sequence, position))
     }
+}
+
+fn slot_prefix(slot: u16) -> Vec<u8> {
+    let [high, low] = slot.to_be_bytes();
+    vec![crate::cluster::SLOT_INDEX, high, low]
+}
+
+fn slot_deadline(root: &Root) -> Bytes {
+    let field_deadline = match &root.value {
+        Value::Hash {
+            count, deadlines, ..
+        } if deadlines.values().sum::<u64>() == *count => deadlines
+            .last_key_value()
+            .map(|(deadline, _)| deadline.saturating_sub(1)),
+        _ => None,
+    };
+    root.deadline
+        .into_iter()
+        .chain(field_deadline)
+        .min()
+        .map_or_else(Bytes::new, |deadline| {
+            Bytes::copy_from_slice(&deadline.to_be_bytes())
+        })
 }
 
 pub(crate) struct Components {

@@ -856,15 +856,19 @@ def field_expiry_restore_rejection(client, key, field, deadline):
 def field_expiry_reopen():
     # Expire the fields while the writer is dead so the maintenance loop
     # cannot have deleted them before the crash.
+    import os
     import subprocess
     from .runner import DEFAULT_BINARY
 
+    operator = "field-expiry-fixture-operator"
+    source_settings = {"KVSLATE_OPERATOR_PASSWORD": operator}
+    importer_env = {**os.environ, "KVSLATE_MIGRATE_SOURCE_OPERATOR_PASSWORD": operator}
     with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as dest:
-        with daemon(source) as (writer, address), daemon(dest) as (_, destination):
+        with daemon(source, **source_settings) as (writer, address), daemon(dest) as (_, destination):
             def migrate(mode):
                 return subprocess.run(
                     [DEFAULT_BINARY.with_name("kvslate-migrate"), mode, "%s:%d" % address, "%s:%d" % destination],
-                    capture_output=True, text=True, timeout=30,
+                    capture_output=True, text=True, timeout=30, env=importer_env,
                 )
 
             with Client(address) as client, Client(destination) as target:
@@ -873,9 +877,10 @@ def field_expiry_reopen():
                 assert client.command("HSET", alone, "a", "gone") == (b":", 1)
                 assert client.command("HSET", stable, "a", "live") == (b":", 1)
                 assert client.command("HPEXPIREAT", stable, FIELD_TEST_DEADLINE, "FIELDS", 1, "a") == integers(1)
-                rejected = migrate("copy")
-                assert rejected.returncode != 0 and "hash field deadlines are unsupported" in rejected.stderr, rejected
-                assert target.command("KEYS", "*") == (b"*", [])
+                copied = migrate("copy")
+                assert copied.returncode == 0, copied
+                assert target.command("HPEXPIRETIME", stable, "FIELDS", 1, "a") == integers(FIELD_TEST_DEADLINE)
+                assert target.command("DEL", key, alone, stable) == (b":", 3)
                 deadline = time.time_ns() // 1_000_000 + 1500
                 for name, field in ((key, b"\xff"), (alone, "a")):
                     assert client.command("HPEXPIREAT", name, deadline, "FIELDS", 1, field) == integers(1)
@@ -884,7 +889,7 @@ def field_expiry_reopen():
                 assert writer.wait(timeout=20) == -9
             time.sleep(max(0, (deadline - time.time_ns() // 1_000_000) / 1000) + 0.015)
 
-        with daemon(source) as (_, address), daemon(dest) as (target_writer, destination):
+        with daemon(source, **source_settings) as (_, address), daemon(dest) as (target_writer, destination):
             with Client(address) as client:
                 assert client.command("EXISTS", alone) == (b":", 0)
                 assert client.command("TYPE", alone) == (b"+", b"none")
@@ -908,7 +913,6 @@ def field_expiry_reopen():
                 assert client.command("RESTORE", "restored-mixed", 0, payload[1]) == OK
                 assert client.command("HGETALL", "restored-mixed") == flat_pairs([(b"", b"live")])
                 assert client.command("HPEXPIRETIME", stable, "FIELDS", 1, "a") == integers(FIELD_TEST_DEADLINE)
-                assert client.command("HPERSIST", stable, "FIELDS", 1, "a") == integers(1)
             copied = migrate("copy")
             assert copied.returncode == 0, copied
             with Client(destination) as target:
@@ -918,7 +922,7 @@ def field_expiry_reopen():
             assert verified.returncode == 0, verified
             target_writer.kill()
             assert target_writer.wait(timeout=20) == -9
-        with daemon(source) as (_, address), daemon(dest) as (_, destination):
+        with daemon(source, **source_settings) as (_, address), daemon(dest) as (_, destination):
             verified = migrate("verify")
             assert verified.returncode == 0, verified
             with Client(address) as client:
