@@ -455,7 +455,9 @@ def check_ranges():
                 rejected = [("ZREMRANGEBYRANK", "bound", 0, -1), ("ZREMRANGEBYSCORE", "bound", "-inf", "+inf"),
                             ("ZREMRANGEBYLEX", "bound", "-", "+"), ("ZRANGESTORE", "bound-target", "bound", 0, -1)]
                 for args in rejected:
-                    assert actual.command(*args)[0] == b"-", args
+                    assert actual.command("MULTI") == (b"+", b"OK")
+                    assert actual.command(*args) == (b"+", b"QUEUED")
+                    assert actual.command("EXEC")[1][0][0] == b"-", args
                     assert actual.command("ZCARD", "bound") == (b":", 4097)
                     assert actual.command("ZSCORE", "bound", "m4096") == (b",", 4096.0)
                     assert actual.command("ZSCORE", "bound-target", "before") == (b",", 5.0)
@@ -656,9 +658,11 @@ def check_algebra():
                     batch = [part for i in range(start, min(4097, start + 500)) for part in (i, f"m{i:04}")]
                     assert actual.command("ZADD", "bound-union", *batch) == (b":", len(batch) // 2)
                 assert actual.command("ZADD", "bound-out", 1, "keep") == (b":", 1)
-                assert actual.command("ZUNIONSTORE", "bound-out", 1, "bound-union")[0] == b"-"
-                assert actual.command("ZINTERSTORE", "bound-out", 1, "bound-union")[0] == b"-"
-                assert actual.command("ZDIFFSTORE", "bound-out", 1, "bound-union")[0] == b"-"
+                assert actual.command("MULTI") == (b"+", b"OK")
+                for command in ("ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE"):
+                    assert actual.command(command, "bound-out", 1, "bound-union") == (b"+", b"QUEUED")
+                tag, replies = actual.command("EXEC")
+                assert tag == b"*" and all(reply[0] == b"-" for reply in replies)
                 assert actual.command("ZCARD", "bound-union") == (b":", 4097)
                 assert actual.command("ZSCORE", "bound-out", "keep") == (b",", 1.0)
                 assert actual.command("ZADD", "match", 1, "m4096") == (b":", 1)

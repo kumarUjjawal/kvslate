@@ -2,6 +2,10 @@
 mod tests;
 
 pub(crate) mod codec;
+mod key_count;
+pub(crate) use key_count::KeyCounts;
+mod random_keys;
+pub(crate) use random_keys::Samples;
 mod slot_image;
 pub(crate) use slot_image::{
     ImageError as SlotImageError, LiveImageError, live_image, patch_image,
@@ -106,6 +110,8 @@ pub(crate) fn known_format(marker: &[u8]) -> bool {
                         | codec::HASH_FIELD_FORMAT
                         | STREAM_GROUPS_FORMAT
                         | codec::FUNCTION_FORMAT
+                        | key_count::FORMAT_ID
+                        | key_count::SAMPLE_FORMAT_ID
                         | changes::FORMAT_ID
                         | crate::replication::FORMAT_ID
                         | crate::search::FORMAT_ID
@@ -212,6 +218,11 @@ pub(crate) struct Txn {
     slot_index: bool,
     cluster_script_rejected: std::sync::atomic::AtomicBool,
     changes: Mutex<RootChanges>,
+    key_count_updates: Mutex<key_count::Updates>,
+    seed_key_counts: bool,
+    key_counts: Option<KeyCounts>,
+    staged_key_counts: Mutex<HashMap<u64, Option<key_count::Summary>>>,
+    samples: Option<Samples>,
     epoch: AtomicU64,
     new_default_epoch: Mutex<Option<u64>>,
     epoch_format: std::sync::atomic::AtomicBool,
@@ -234,6 +245,11 @@ impl Txn {
             slot_index: false,
             cluster_script_rejected: Default::default(),
             changes: Mutex::default(),
+            key_count_updates: Mutex::default(),
+            seed_key_counts: false,
+            key_counts: None,
+            staged_key_counts: Mutex::default(),
+            samples: None,
             epoch: AtomicU64::default(),
             new_default_epoch: Mutex::default(),
             epoch_format: std::sync::atomic::AtomicBool::default(),
@@ -378,6 +394,7 @@ impl Txn {
     pub(crate) async fn rotate_epoch(&self, namespace: u64) -> Result<u64, StorageError> {
         let previous = self.resolve_epoch(namespace).await?;
         let next = self.allocate_epoch().await?;
+        self.retire_key_count(previous).await?;
         self.put(epoch_record(RETIRED_EPOCH, previous), Bytes::new())?;
         self.put(
             epoch_record(EPOCH_POINTER, namespace),
@@ -437,6 +454,7 @@ impl Txn {
         self.delete(epoch_record(NAMESPACES, id))?;
         self.delete(epoch_record(FUNCTION_CATALOG, id))?;
         self.delete(epoch_record(EPOCH_POINTER, id))?;
+        self.retire_key_count(epoch).await?;
         self.put(epoch_record(RETIRED_EPOCH, epoch), Bytes::new())
     }
 
@@ -588,6 +606,7 @@ impl Txn {
                 self.delete(index)?;
             }
         }
+        self.record_key_count(epoch, key, previous, next);
         let row = codec::root_key(epoch, key);
         if let Some(root) = next {
             let format = root.value.required_format();
@@ -918,7 +937,15 @@ impl Txn {
         &self,
         after: Option<&[u8]>,
     ) -> Result<Components, StorageError> {
-        self.scan_components(codec::row_prefix(codec::ROOT, self.epoch()), after)
+        self.scan_epoch_roots(self.epoch(), after).await
+    }
+
+    async fn scan_epoch_roots(
+        &self,
+        epoch: u64,
+        after: Option<&[u8]>,
+    ) -> Result<Components, StorageError> {
+        self.scan_components(codec::row_prefix(codec::ROOT, epoch), after)
             .await
     }
 
@@ -1191,6 +1218,7 @@ impl Txn {
         let mut page = ReclaimPage::default();
         while page.rows < limit as u64 && page.bytes < crate::resp::MAX_REPLY as u64 {
             let Some((key, suffix, value)) = rows.next().await? else {
+                self.finish_key_count(epoch).await?;
                 self.delete(&job.key)?;
                 page.completed_epoch = true;
                 break;
@@ -1343,6 +1371,7 @@ impl Txn {
         mut self,
         now: i64,
     ) -> Result<(u64, Option<changes::Position>), StorageError> {
+        self.stage_key_counts().await?;
         self.stage_required_formats().await?;
         let position = if let Some(effects) = self.captured.take() {
             changes::append(&self.inner, effects.into_inner().unwrap(), now).await?
@@ -1355,6 +1384,11 @@ impl Txn {
             .commit()
             .await?
             .map_or(snapshot, |commit| commit.seqnum());
+        // The ordered engine may use this summary for its next transaction.
+        // Publication still waits for the commit sequence to become durable.
+        if let Some(counts) = self.key_counts {
+            counts.publish(self.staged_key_counts.into_inner().unwrap());
+        }
         Ok((sequence, position))
     }
 }

@@ -52,7 +52,7 @@ pub(crate) struct AddOptions {
     pub(crate) incr: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Bounds<T> {
     pub(crate) min: Bound<T>,
     pub(crate) max: Bound<T>,
@@ -81,19 +81,19 @@ impl<T> RangeBounds<T> for Bounds<T> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ValueRange {
     Score(Bounds<f64>),
     Lex(Option<Bounds<Bytes>>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum RangeMode {
     Rank(i64, i64),
     Value(ValueRange),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Selection {
     pub(crate) mode: RangeMode,
     pub(crate) reverse: bool,

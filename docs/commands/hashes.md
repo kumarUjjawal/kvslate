@@ -32,7 +32,8 @@ Increments keep live field deadlines. Key deadlines and field deadlines are inde
 
 ## Limits and Redis differences
 
-- Hash enumeration and sampling accept up to 4,096 fields. The 2 MiB reply limit applies.
+- For direct `HGETALL`, `HKEYS`, `HVALS`, and `HRANDFIELD`, the [collection snapshot limits](../architecture.md#limits) apply.
+- `HRANGEBYLEX` accepts up to 4,096 live fields and uses the 2 MiB reply limit.
 - A hash can have up to 4,096 timed fields and 512 distinct deadlines. The maximum deadline is 2⁴⁶ − 1 milliseconds.
 - Redis 7.2 accepts one pair for `HSETNX`. Kvslate accepts more than one pair. Redis 7.2 does not have `HRANGEBYLEX` and `HSETEXPIRE`.
 - `HINCRBY` accepts leading zeros and negative zero. `HINCRBYFLOAT` returns up to 17 significant digits.

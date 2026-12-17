@@ -4,6 +4,7 @@ use std::ops::Range;
 pub(crate) const MAX_FRAME: usize = 1024 * 1024;
 pub(crate) const MAX_ARGS: usize = 1024;
 pub(crate) const MAX_REPLY: usize = 2 * MAX_FRAME;
+pub(crate) const MAX_COLLECTION_REPLY: usize = 16 * MAX_FRAME;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Protocol {
@@ -34,6 +35,7 @@ pub(crate) enum Reply {
     RawNull,
     ScoredArray(Vec<(Reply, f64)>),
     Map(Vec<(Reply, Reply)>),
+    EncodedCollection(Bytes),
 }
 
 impl Reply {
@@ -61,9 +63,11 @@ impl Reply {
             Self::Score(_) => 360,
             Self::Double(value) | Self::RawDouble(value) => 16 + value.len(),
             Self::ScoredArray(items) => {
+                // A shortest binary64 score with a sign uses at most 32
+                // bytes here. Allow another 16 for either protocol's framing.
                 16 + items
                     .iter()
-                    .map(|(m, _)| m.encoded_upper_bound() + 368)
+                    .map(|(m, _)| m.encoded_upper_bound() + 48)
                     .sum::<usize>()
             }
             Self::Array(items) | Self::Push(items) | Self::Set(items) => {
@@ -75,6 +79,7 @@ impl Reply {
                     .map(|(k, v)| k.encoded_upper_bound() + v.encoded_upper_bound())
                     .sum::<usize>()
             }
+            Self::EncodedCollection(encoded) => encoded.len(),
         }
     }
 
@@ -154,6 +159,7 @@ impl Reply {
                 }
             }
             Self::Silent => {}
+            Self::EncodedCollection(encoded) => out.extend_from_slice(encoded),
             Self::Array(items) | Self::Push(items) => {
                 let tag = if matches!(self, Self::Push(_)) && protocol == Protocol::Resp3 {
                     b'>'

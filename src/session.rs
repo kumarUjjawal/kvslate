@@ -350,6 +350,7 @@ impl Session {
             writes,
             position: self.write_position.clone(),
             cluster_route: self.cluster_route,
+            protocol: self.protocol,
         }
     }
 
@@ -918,6 +919,19 @@ impl Session {
                         } else {
                             standalone.then_some(command::replication::STANDALONE_INFO)
                         };
+                        let keyspace;
+                        let keyspace = if crate::telemetry::info_includes(&sections, b"keyspace") {
+                            match engine.execute_in(Job::KeyspaceInfo, size, access).await? {
+                                Reply::Text(text) => {
+                                    keyspace = text;
+                                    Some(keyspace.as_ref())
+                                }
+                                Reply::Error(ref error) if error.starts_with("LOADING ") => None,
+                                reply => return Some((reply, false)),
+                            }
+                        } else {
+                            None
+                        };
                         self.traffic().info(
                             &sections,
                             (access.revision.is_none()).then(|| ClientCounts {
@@ -925,7 +939,7 @@ impl Session {
                                 monitors: self.diagnostics().monitor_count(),
                                 pubsub_slow_disconnects: self.pubsub.slow_disconnects.load(Relaxed),
                             }),
-                            replication,
+                            (replication, keyspace),
                             engine.cluster.is_some(),
                             engine.admin.persistence(),
                         )

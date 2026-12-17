@@ -39,7 +39,9 @@ def hashes():
                 large = b"x" * (900 * 1024)
                 for field in ("a", "b", "c"):
                     assert client.command("HSET", "large", field, large) == (b":", 1)
-                assert client.command("HGETALL", "large")[0] == b"-"
+                assert client.command("HGETALL", "large") == flat_pairs(
+                    [(field, large) for field in (b"a", b"b", b"c")]
+                )
                 assert client.command("HMGET", "large", "a", "a", "a")[0] == b"-"
                 assert client.command("HLEN", "large") == (b":", 3)
                 assert client.command("HSET", key, b"durable\x00", b"payload\xff")[0] == b":"
@@ -383,7 +385,8 @@ def accessor_limits(address, client):
         assert tag == b"*" and len(items) == 4096
     assert client.command("HMSET", key, "over", "value") == OK
     for cmd in ("HKEYS", "HVALS"):
-        assert client.command(cmd, key) == LIMIT
+        tag, items = client.command(cmd, key)
+        assert tag == b"*" and len(items) == 4097
     assert client.command("HLEN", key) == (b":", 4097)
     assert client.command("HSTRLEN", key, "over") == (b":", 5)
 
@@ -398,8 +401,10 @@ def accessor_limits(address, client):
     for suffix in (b"a", b"b", b"c"):
         assert client.command("HMSET", "access-wide-values", suffix, large) == OK
         assert client.command("HMSET", "access-wide-fields", large + suffix, b"v") == OK
-    assert client.command("HVALS", "access-wide-values") == LIMIT
-    assert client.command("HKEYS", "access-wide-fields") == LIMIT
+    assert client.command("HVALS", "access-wide-values") == (b"*", [(b"$", large)] * 3)
+    assert client.command("HKEYS", "access-wide-fields") == (
+        b"*", [(b"$", large + suffix) for suffix in (b"a", b"b", b"c")]
+    )
     assert client.command("HKEYS", "access-wide-values") == (b"*", [(b"$", v) for v in (b"a", b"b", b"c")])
     assert client.command("HVALS", "access-wide-fields") == (b"*", [(b"$", b"v")] * 3)
     assert client.command("HSTRLEN", "access-wide-values", "a") == (b":", len(large))
@@ -525,14 +530,16 @@ def selection_limits(client):
     assert one[0] == b"$" and 0 <= int(one[1]) < 4096
     assert client.command("HMSET", "hash-enumeration-rows", "over", "value") == OK
     assert client.command("HRANGEBYLEX", "hash-enumeration-rows", "-", "+") == LIMIT
-    assert client.command("HRANDFIELD", "hash-enumeration-rows") == LIMIT
+    assert client.command("HRANDFIELD", "hash-enumeration-rows")[0] == b"$"
     assert client.command("HLEN", "hash-enumeration-rows") == (b":", 4097)
     assert client.command("HRANGEBYLEX", "access-wide-values", "+", "-", "REV") == LIMIT
-    assert client.command("HRANDFIELD", "access-wide-values", 3, "WITHVALUES") == LIMIT
+    tag, items = client.command("HRANDFIELD", "access-wide-values", 3, "WITHVALUES")
+    assert tag == b"*" and sorted(items[::2]) == [(b"$", x) for x in (b"a", b"b", b"c")]
+    assert items[1::2] == [(b"$", b"x" * (710 * 1024))] * 3
     assert client.command("HLEN", "access-wide-values") == (b":", 3)
     assert client.command("HMSET", "hash-one-sample", b"", b"\x00") == OK
     assert client.command("HRANDFIELD", "hash-one-sample", -4096) == (b"*", [(b"$", b"")] * 4096)
-    assert client.command("HRANDFIELD", "hash-one-sample", -4097) == LIMIT
+    assert client.command("HRANDFIELD", "hash-one-sample", -131073) == LIMIT
     assert client.command("HRANDFIELD", "hash-one-sample", -(2**63)) == LIMIT
     assert client.command("HLEN", "hash-one-sample") == (b":", 1)
 

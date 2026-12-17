@@ -333,11 +333,14 @@ impl Hash<'_> {
                     return Ok(reply_limit());
                 }
                 match (&mut reply, projection) {
-                    (Reply::Map(items), Projection::Pairs) => {
-                        items.push((Reply::bulk(field), Reply::bulk(value)))
-                    }
+                    (Reply::Map(items), Projection::Pairs) => items.push((
+                        Reply::bulk(field),
+                        Reply::bulk(Bytes::copy_from_slice(&value)),
+                    )),
                     (Reply::Array(items), Projection::Keys) => items.push(Reply::bulk(field)),
-                    (Reply::Array(items), Projection::Values) => items.push(Reply::bulk(value)),
+                    (Reply::Array(items), Projection::Values) => {
+                        items.push(Reply::bulk(Bytes::copy_from_slice(&value)))
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -401,6 +404,7 @@ impl Hash<'_> {
             if !self.field_is_live(generation, &field).await? {
                 continue;
             }
+            let mut owned_value = None;
             while let Some((_, slot)) = ranks.next_if(|(rank, _)| *rank == row) {
                 size += 16 + field.len();
                 if with_values {
@@ -409,7 +413,12 @@ impl Hash<'_> {
                 if size > work.reply_bytes {
                     return Ok(reply_limit());
                 }
-                samples[slot] = Some((field.clone(), with_values.then(|| value.clone())));
+                let value = with_values.then(|| {
+                    owned_value
+                        .get_or_insert_with(|| Bytes::copy_from_slice(&value))
+                        .clone()
+                });
+                samples[slot] = Some((field.clone(), value));
             }
             row += 1;
             if ranks.peek().is_none() {

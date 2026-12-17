@@ -42,7 +42,8 @@ Group and consumer names can use up to 128 bytes.
 - `XRANGE COUNT 0` and `XREVRANGE COUNT 0` return RESP2 bulk null. Redis returns a null array.
 - The ID option and the direction option of `XLEN` extend Redis 7.2. Missing-key creation by `XSETID` also extends Redis 7.2.
 - Approximate trim removes eligible entries individually. Redis can retain extra entries at listpack boundaries.
-- A command can mutate up to 4,096 entries. Range reads and trims also have byte limits and work limits.
+- For direct `XRANGE` and `XREVRANGE`, the [collection snapshot limits](../architecture.md#limits) apply.
+- A stream command can mutate up to 4,096 entries. Trims also have a byte limit.
 - Blocking reads can wait on up to 32 streams. The aggregate work and reply limits apply to the full request.
 
 ## Portable values

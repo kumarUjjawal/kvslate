@@ -42,7 +42,7 @@ Deadline keys put a sign-adjusted timestamp first so that maintenance can scan t
 
 | Record | Contents |
 | --- | --- |
-| Store metadata | Active formats, generation counter, namespace catalog, and pointers to active epochs. |
+| Store metadata | Active formats, generation counter, namespace catalog, pointers to active epochs, and key counts. |
 | Root | One row for each stored key in an epoch. The row stores the type, the optional deadline, and the inline value or the collection metadata. |
 | Child | A row under the epoch, key, and generation. The row class selects the field, member, position, or index. |
 | Expiry index | A deadline and the identity of the root or hash field that owns it. |
@@ -73,6 +73,18 @@ Each batch updates its resume position with its deletions. SlateDB compaction la
 Kvslate keeps effective time nondecreasing within a process.
 If the clock of a replacement writer runs behind, an unswept expired key can become visible again.
 Thus the clocks of all writers must stay synchronized.
+
+## Key counts
+
+Each count belongs to one active epoch. A transaction that adds or removes a root updates the count in the same commit. A deadline that passes does not change the count. The removal of the root changes the count.
+
+If an epoch has no count, the first count request starts a build. After startup or promotion, maintenance also checks each active scope. If a scope has more roots or root bytes than one build step can process, maintenance starts its build. The engine processes a maximum of 1,024 roots per step. It stops processing after 2 MiB of root data plus one record. The next step starts after the saved key. Writes update the count for keys at or before the saved key. The engine saves progress in the same commit as the count. A restart continues the build.
+
+A flush or namespace deletion hides the count and cancels its build. Reclamation removes the count and index rows in bounded steps. Change capture, replica sync, and checkpoints carry the count and index with the root records.
+
+If key deadlines or hash field deadlines can hide roots, `RANDOMKEY` starts a sampling index when necessary. Otherwise, it reads the root order. The index orders keys by the last time that they can be live. If a transaction changes the visibility of a root, it changes the index. `RANDOMKEY` can skip keys that are past this time. `KEYS` can read this index from a snapshot outside the ordered engine. Its large scans use two dedicated slots. Its small scans and collection reads use neither slot. A scan releases engine admission before it waits for a slot.
+
+The first saved count activates storage format 21 or later. A saved sampling index activates format 22. Before you update a primary, update its replicas to a version that supports format 22. To return to a version before the active format, restore a checkpoint from before activation. Then reconcile the writes that Kvslate acknowledged after that checkpoint.
 
 ## Transactions
 
@@ -113,12 +125,25 @@ If a subscriber queue becomes full, Kvslate disconnects that subscriber.
 | Item | Limit |
 | --- | --- |
 | Connection | 64 concurrent connections. One command in flight per connection. |
-| Request and reply | 1 MiB and 1,024 arguments per request. 2 MiB per reply. |
+| Request and reply | 1 MiB and 1,024 arguments per request. The standard reply limit is 2 MiB. |
+| Collection snapshots | Two reads can use the large budget at the same time. The large budget allows 131,072 rows and up to 16 MiB each for temporary data and the encoded reply. |
 | Engine admission | 32 requests and 8 MiB total. |
 | Blocked requests | 32 parked requests and 8 MiB total. Each request can use up to 32 keys. |
 | Transaction | 128 queued commands and 1 MiB of frames. Up to 256 watched keys and 1 MiB of key bytes. |
 | Time | Two seconds for a socket write. Ten seconds each for engine work and durability. |
 | Collection work | Many operations limit work to 4,096 rows and 2 MiB. The applicable [command page](commands/README.md) gives the limit. |
+
+For the collection snapshot commands, the ordered engine selects one read-only snapshot.
+The standard limit is 4,096 rows and 2 MiB.
+When the engine queue is empty, the engine can start a small read with a limit of 64 rows and 64 KiB.
+If this probe yields or needs more work, a separate task continues the read.
+If the standard budget is too small, the read releases engine admission capacity and waits for a large-read slot until the command deadline.
+The large read continues on the same snapshot.
+Reads within the standard budget do not need a large-read slot.
+The reply waits for the snapshot sequence to become durable.
+To find the end of a range, some commands can read one more row.
+Hash enumeration and sampling can also visit up to 4,096 expired fields.
+Inside `MULTI`/`EXEC` and Lua, the collection snapshot commands use the transaction view, 4,096 rows and a 2 MiB reply limit.
 
 ## Change capture
 

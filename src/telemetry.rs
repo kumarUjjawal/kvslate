@@ -217,7 +217,7 @@ impl Traffic {
         &self,
         sections: &[Bytes],
         clients: Option<ClientCounts>,
-        replication: Option<&str>,
+        (replication, keyspace): (Option<&str>, Option<&[u8]>),
         cluster_enabled: bool,
         persistence: crate::admin::Persistence,
     ) -> Reply {
@@ -290,6 +290,10 @@ impl Traffic {
         }
         if cluster_enabled && includes(b"cluster") {
             text.push_str("# Cluster\r\ncluster_enabled:1\r\n\r\n");
+        }
+        let mut text = text.into_bytes();
+        if let Some(keyspace) = keyspace {
+            text.extend_from_slice(keyspace);
         }
         Reply::Text(text.into())
     }

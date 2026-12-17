@@ -368,13 +368,17 @@ def limits_and_recovery():
                     assert c.reply() == OK
                     assert [c.reply() for _ in range(start, stop)] == [(b"+", b"QUEUED")] * (stop - start)
                     assert c.reply() == array(*(bulk(f"{n}-0") for n in range(start, stop)))
-                check(c, WORK_LIMIT, "XRANGE", "large", "-", "+")
-                check(c, WORK_LIMIT, "XREVRANGE", "large", "+", "-", "COUNT", 4097)
+                check(c, array(*(entry(f"{n}-0", "f", "v") for n in range(1, 4098))),
+                      "XRANGE", "large", "-", "+")
+                check(c, array(*(entry(f"{n}-0", "f", "v") for n in range(4097, 0, -1))),
+                      "XREVRANGE", "large", "+", "-", "COUNT", 4097)
                 check(c, WORK_LIMIT, "XINFO", "STREAM", "large", "FULL", "COUNT", 0)
                 relocation_limit = (b"-", b"ERR Kvslate value exceeds its relocation or serialization work limit")
                 check(c, OK, "SET", "destination", "preserved")
-                check(c, relocation_limit, "COPY", "large", "destination", "REPLACE")
-                check(c, relocation_limit, "RENAME", "large", "destination")
+                check(c, OK, "MULTI")
+                check(c, (b"+", b"QUEUED"), "COPY", "large", "destination", "REPLACE")
+                check(c, (b"+", b"QUEUED"), "RENAME", "large", "destination")
+                check(c, array(relocation_limit, relocation_limit), "EXEC")
                 check(c, relocation_limit, "DUMP", "large")
                 check(c, bulk("preserved"), "GET", "destination")
                 check(c, WORK_LIMIT, "XREAD", "COUNT", 2049, "STREAMS", "large", "large", "0", "0")
@@ -394,7 +398,8 @@ def limits_and_recovery():
                       "XRANGE", "large", "-", "+")
                 for n in (1, 2, 3):
                     check(c, bulk(f"{n}-0"), "XADD", "wide", n, "f", b"x" * 720_000)
-                check(c, REPLY_LIMIT, "XRANGE", "wide", "-", "+")
+                check(c, array(*(entry(f"{n}-0", "f", b"x" * 720_000) for n in range(1, 4))),
+                      "XRANGE", "wide", "-", "+")
                 tag, entries = c.command("XREVRANGE", "wide", "+", "-", "COUNT", 2)
                 assert tag == b"*" and len(entries) == 2
                 check(c, (b":", 3), "XLEN", "wide")

@@ -703,8 +703,10 @@ async fn pop(
     if reply.encoded_upper_bound() > work.reply_bytes {
         return Ok(reply_limit());
     }
-    remove_selection(context, generation, cardinality, &items, work)?;
-    Ok(reply)
+    match remove_selection(context, generation, cardinality, &items, work)? {
+        error @ Reply::Error(_) => Ok(error),
+        _ => Ok(reply),
+    }
 }
 
 fn remove_selection(
@@ -715,7 +717,7 @@ fn remove_selection(
     work: &WorkBudget,
 ) -> Result<Reply, StorageError> {
     let removed = items.len() as i64;
-    if removed > work.mutations {
+    if !index_writes_fit(context.key, items, work) {
         return Ok(reply_limit());
     }
     if removed != 0 {
@@ -742,7 +744,7 @@ async fn store(
     work: &WorkBudget,
 ) -> Result<Reply, StorageError> {
     let count = items.len() as u64;
-    if count > work.mutations as u64 {
+    if !index_writes_fit(dest, &items, work) {
         return Ok(reply_limit());
     }
     let txn = context.txn;
@@ -761,6 +763,18 @@ async fn store(
     };
     txn.replace_root(dest, previous.as_ref(), root.as_ref())?;
     Ok(Reply::Integer(count as i64))
+}
+
+fn index_writes_fit(key: &[u8], items: &[(Bytes, f64)], work: &WorkBudget) -> bool {
+    // Each member uses two keys that include the escaped parent and member.
+    let escaped = |bytes: &[u8]| bytes.len() + bytes.iter().filter(|&&byte| byte == 0).count();
+    let prefix = 96 + 2 * escaped(key);
+    items.len() <= work.mutations as usize
+        && items
+            .iter()
+            .map(|(member, _)| prefix + 2 * escaped(member))
+            .sum::<usize>()
+            <= 2 * work.temporary_bytes
 }
 
 struct Input {

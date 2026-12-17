@@ -190,21 +190,24 @@ def sampling_bounded(client):
     add_members(client, "sampling-bounded", members)
     population = set(members)
     sampled(client, "sampling-bounded", population, 2, False, -4096)
-    assert client.command("SRANDMEMBER", "sampling-bounded", -4097) == SET_LIMIT
+    assert client.command("SRANDMEMBER", "sampling-bounded", -131073) == SET_LIMIT
     assert client.command("SADD", "sampling-bounded", b"overflow") == (b":", 1)
     assert watched_exec(
         client, ["sampling-bounded"],
         ("SPOP", "sampling-bounded", 2), ("SCARD", "sampling-bounded"),
         ("SISMEMBER", "sampling-bounded", "overflow"),
     ) == (b"*", [SET_LIMIT, (b":", 4097), (b":", 1)])
-    assert client.command("SRANDMEMBER", "sampling-bounded") == SET_LIMIT
+    assert client.command("SRANDMEMBER", "sampling-bounded")[1] in population | {b"overflow"}
 
     large = [bytes([n]) + b"x" * 700_000 for n in range(3)]
     assert client.command("SADD", "sampling-large", large[0]) == (b":", 1)
     assert client.command("SRANDMEMBER", "sampling-large", -2) == (
         b"*", [(b"$", large[0])] * 2
     )
-    assert client.command("SRANDMEMBER", "sampling-large", -3) == REPLY_LIMIT
+    assert client.command("SRANDMEMBER", "sampling-large", -3) == (
+        b"*", [(b"$", large[0])] * 3
+    )
+    assert client.command("SRANDMEMBER", "sampling-large", -24) == REPLY_LIMIT
     for member in large[1:]:
         assert client.command("SADD", "sampling-large", member) == (b":", 1)
     assert client.command("SPOP", "sampling-large", 3) == SET_LIMIT

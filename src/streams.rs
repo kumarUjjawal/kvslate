@@ -527,7 +527,9 @@ impl Stream<'_> {
                 return Ok(work_limit());
             }
             work.rows -= 1;
-            let entry = entry_reply(Id::from_bytes(&id)?, fields)?;
+            // The reply retains slices of this row. Own just the row bytes
+            // so a small reply cannot retain the whole storage block.
+            let entry = entry_reply(Id::from_bytes(&id)?, Bytes::copy_from_slice(&fields))?;
             bytes += entry.encoded_upper_bound();
             if bytes > work.reply_bytes.min(work.temporary_bytes) {
                 return Ok(reply_limit());

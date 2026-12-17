@@ -573,6 +573,10 @@ async fn write_reply(
     protocol: Protocol,
     budget: Duration,
 ) -> io::Result<usize> {
+    if let Reply::EncodedCollection(encoded) = reply {
+        tokio::time::timeout(budget, out.write_all(encoded)).await??;
+        return Ok(encoded.len());
+    }
     write_replies(out, std::slice::from_ref(reply), protocol, budget).await
 }
 

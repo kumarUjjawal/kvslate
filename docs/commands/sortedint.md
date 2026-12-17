@@ -15,7 +15,9 @@ A nonzero reverse cursor can include zero. If zero is in the bounds, a value ran
 For ranks, limit zero requests all remaining results. For value ranges, a negative offset acts as zero.
 A nonpositive value-range count requests all remaining results within the work limit.
 
-A command can visit up to 4,096 rows plus lookahead. Key size and the reply limit can reduce the number of results.
+For direct range commands, the [collection snapshot limits](../architecture.md#limits) apply.
+Key size can reduce the number of rows that a command can visit.
+The command can read one additional row to check if more data is available.
 If the input is invalid or the work exceeds a limit, the membership and the deadline do not change.
 
 `TYPE` returns `sortedint`. The logical importer rejects sorted integers.

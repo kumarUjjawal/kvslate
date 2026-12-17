@@ -1,7 +1,9 @@
 mod waiters;
 
 use std::collections::HashMap;
+use std::future::{Future, poll_fn};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use slatedb::{Db, DbStatus};
@@ -14,7 +16,7 @@ use crate::command::{blocking::Blocking, keys::KeyCommand, scans::Scan};
 use crate::keyspace::{self, Access, Effects, NamespaceId, Scope, WorkBudget};
 use crate::pubsub::{self, Registry};
 use crate::replication::Replication;
-use crate::resp::Reply;
+use crate::resp::{MAX_COLLECTION_REPLY, MAX_REPLY, Protocol, Reply};
 use crate::scan::Cursors;
 use crate::server::EngineOptions;
 use crate::storage::{PointView, StorageError, Txn};
@@ -48,6 +50,7 @@ pub(crate) enum Job {
     Data(DataCommand),
     Scan(Scan),
     Keys(crate::scan::Glob),
+    KeyspaceInfo,
     Watch(Vec<Bytes>, oneshot::Sender<Vec<WatchedKey>>),
     Exec(Batch),
     PubSub(crate::command::pubsub::Action),
@@ -87,6 +90,153 @@ pub(crate) struct ClientWrite {
     pub writes: bool,
     pub position: Option<WritePosition>,
     pub cluster_route: Option<ClusterRoute>,
+    pub protocol: Protocol,
+}
+
+fn collection_probe(command: &DataCommand) -> Option<DataCommand> {
+    use crate::collections::Collection::{List as Lists, Set as Sets, SortedSet as Zsets};
+    use crate::command::{
+        hashes::HashCommand,
+        lists::List,
+        sets::{Sample, Set},
+        sortedint::SortedInt,
+        streams::StreamCommand,
+        zsets::SortedSet,
+    };
+
+    Some(match command {
+        DataCommand::Hash(key, HashCommand::Enumerate(projection)) => {
+            DataCommand::Hash(key.clone(), HashCommand::Enumerate(*projection))
+        }
+        DataCommand::Hash(key, HashCommand::RandomField(count, values)) => {
+            DataCommand::Hash(key.clone(), HashCommand::RandomField(*count, *values))
+        }
+        DataCommand::Collection(key, collection) => {
+            let probe = match collection {
+                Sets(Set::Members) => Sets(Set::Members),
+                Sets(Set::Sample(Sample::Random, count)) => {
+                    Sets(Set::Sample(Sample::Random, *count))
+                }
+                Lists(List::Range { start, end }) => Lists(List::Range {
+                    start: *start,
+                    end: *end,
+                }),
+                Lists(List::Position {
+                    value,
+                    rank,
+                    count,
+                    max_len,
+                }) => Lists(List::Position {
+                    value: value.clone(),
+                    rank: *rank,
+                    count: *count,
+                    max_len: *max_len,
+                }),
+                Zsets(SortedSet::Range(selection, scores)) => {
+                    Zsets(SortedSet::Range(selection.clone(), *scores))
+                }
+                Zsets(SortedSet::Rank {
+                    member,
+                    reverse,
+                    score,
+                }) => Zsets(SortedSet::Rank {
+                    member: member.clone(),
+                    reverse: *reverse,
+                    score: *score,
+                }),
+                Zsets(SortedSet::CountRange(range)) => Zsets(SortedSet::CountRange(range.clone())),
+                _ => return None,
+            };
+            DataCommand::Collection(key.clone(), probe)
+        }
+        DataCommand::SortedInt(key, SortedInt::Range(range)) => {
+            DataCommand::SortedInt(key.clone(), SortedInt::Range(range.clone()))
+        }
+        DataCommand::Stream(
+            key,
+            StreamCommand::Range {
+                bounds,
+                reverse,
+                count,
+            },
+        ) => DataCommand::Stream(
+            key.clone(),
+            StreamCommand::Range {
+                bounds: *bounds,
+                reverse: *reverse,
+                count: *count,
+            },
+        ),
+        _ => return None,
+    })
+}
+
+fn collection_needs_large_budget(reply: &Reply) -> bool {
+    // Only these budget errors from the probe can change on the same snapshot.
+    matches!(reply, Reply::Error(message) if matches!(
+        message.as_str(),
+        "ERR Kvslate response exceeds its size limit"
+            | "ERR Kvslate list operation exceeds its work limit"
+            | "ERR Kvslate set operation exceeds its work limit"
+            | "ERR Kvslate sorted-integer command exceeds its work limit"
+            | "ERR Kvslate stream operation exceeds its work limit"
+    ))
+}
+
+fn direct_work(command: &DataCommand) -> WorkBudget {
+    use crate::collections::Collection::{List as Lists, Set as Sets, SortedSet as Zsets};
+    use crate::command::{
+        keys::Relocation,
+        lists::List,
+        sets::{AlgebraOutput, Sample, Set},
+        zsets::{Algebra, SortedSet},
+    };
+
+    let mut work = WorkBudget::default();
+    if matches!(
+        command,
+        DataCommand::Key(KeyCommand::Relocate {
+            mode: Relocation::Copy { .. } | Relocation::Rename | Relocation::RenameNx,
+            ..
+        }) | DataCommand::Collection(_, Lists(List::Remove { .. } | List::Trim { .. }))
+            | DataCommand::Collection(
+                _,
+                Sets(
+                    Set::Sample(Sample::Pop, Some(_))
+                        | Set::Algebra {
+                            output: AlgebraOutput::Store,
+                            ..
+                        }
+                )
+            )
+            | DataCommand::Collection(
+                _,
+                Zsets(
+                    SortedSet::RemoveRange(_)
+                        | SortedSet::Pop { count: Some(_), .. }
+                        | SortedSet::RangeStore { .. }
+                        | SortedSet::Algebra(Algebra {
+                            output: crate::command::zsets::AlgebraOutput::Store(_),
+                            ..
+                        })
+                )
+            )
+    ) {
+        work.rows = 8192;
+        work.mutations = 8192;
+    }
+    work
+}
+
+struct CollectionBuffer {
+    encoded: Vec<u8>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for CollectionBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.encoded
+    }
 }
 
 struct Request {
@@ -359,9 +509,13 @@ async fn run(
         WalFlusher::default()
     };
     let read_slots = Arc::new(Semaphore::new(point_read_slots));
+    let collection_slots = Arc::new(Semaphore::new(2));
+    let key_scan_slots = Arc::new(Semaphore::new(2));
     let mut now = 0;
     let mut image = 0u64;
     let mut cursors = Cursors::default();
+    let samples = crate::storage::Samples::default();
+    let key_counts = crate::storage::KeyCounts::default();
     let mut watches = Watches::default();
     let mut waiters = Waiters::default();
     let mut waiter_tick = tokio::time::interval(CHECK_INTERVAL);
@@ -376,6 +530,11 @@ async fn run(
     let (mut search_writes, mut search_active) =
         crate::search::Maintenance::resume(&startup, search_installed && writable).await?;
     let mut search = crate::search::Maintenance::default();
+    let mut key_count_scopes = if writable {
+        startup.key_count_scopes(cluster.is_some()).await?
+    } else {
+        Default::default()
+    };
     drop(startup);
     let mut maintenance_seq = 0;
     let mut retirements = HashMap::new();
@@ -427,6 +586,7 @@ async fn run(
                         now = monotonic_wall(now);
                         let work = async {
                             let mut txn = Txn::begin_capturing(&db, capture.enabled || replication.is_some())?;
+                            txn.attach_key_counts(key_counts.clone());
                             if let Some(writes) = &search_writes {
                                 txn.attach_search(writes.clone());
                             }
@@ -443,6 +603,11 @@ async fn run(
                                 txn.sweep_expired(now, 32).await?
                             };
                             let reclaim = txn.reclaim_page(64).await?;
+                            if !txn.advance_key_count().await?
+                                && let Some(scope) = key_count_scopes.pop_front()
+                            {
+                                txn.probe_large_keyspace(scope).await?;
+                            }
                             if search_active {
                                 search_active = search.tick(&db, &txn).await?;
                             }
@@ -451,6 +616,7 @@ async fn run(
                             let sequence = txn.commit_at(now).await?;
                             if sequence > snapshot {
                                 maintenance_seq = sequence;
+                                flusher.request(&status, sequence);
                             }
                             watches.record(changes);
                             record_retirements(&mut retirements, retired, &metrics);
@@ -535,6 +701,7 @@ async fn run(
             continue;
         }
         if let Job::Cluster(request) = command {
+            key_counts.clear();
             use crate::cluster::transfer::Request as Transfer;
             let wakes = matches!(
                 request,
@@ -564,6 +731,7 @@ async fn run(
             continue;
         }
         if let Job::Replication(job) = command {
+            key_counts.clear();
             if let Some(cluster) = &cluster {
                 use crate::replication::Job as Repl;
                 let allowed = match &job {
@@ -606,6 +774,9 @@ async fn run(
                     search_installed && replication.writable(),
                 )
                 .await?;
+                if replication.writable() {
+                    key_count_scopes = txn.key_count_scopes(cluster.is_some()).await?;
+                }
                 watches.invalidate();
                 waiters.mark_ready(&Default::default(), true, txn.snapshot_seq());
             }
@@ -676,6 +847,174 @@ async fn run(
             response,
             permits,
         };
+        if let Job::Keys(pattern) = command {
+            let txn = Txn::begin_read_only(&db)?;
+            let sequence = txn.snapshot_seq();
+            // One in-flight command per connection bounds the snapshot queue.
+            drop(publication.permits.take());
+            let status = status.clone();
+            let metrics = metrics.clone();
+            let pubsub = pubsub.clone();
+            let flusher = flusher.clone();
+            let slots = key_scan_slots.clone();
+            publishes.spawn(async move {
+                let read = async {
+                    if (access.revision.is_some() && access.image != image)
+                        || !access.authorized(&txn).await?
+                    {
+                        return Ok(keyspace::revoked_token());
+                    }
+                    txn.set_epoch(txn.resolve_epoch(access.namespace).await?);
+                    crate::scan::keys(&txn, &pattern, now, &slots).await
+                };
+                let reply = tokio::select! {
+                    biased;
+                    _ = publication.response.closed() => return Ok(()),
+                    result = tokio::time::timeout_at((started + budget).into(), read) => match result {
+                        Ok(reply) => reply?,
+                        Err(_) => Reply::error("ERR Kvslate KEYS exceeds its time limit"),
+                    },
+                };
+                drop(txn);
+                let result = Applied {
+                    effects: reply.into(),
+                    sequence,
+                    ttl_rewrite_bytes: 0,
+                    registration: None,
+                };
+                publication
+                    .publish(result, &flusher, status, budget, metrics, pubsub)
+                    .await
+            });
+            continue;
+        }
+        if !client_write.writes
+            && let Job::Data(data) = &command
+            && let Some(probe) = collection_probe(data)
+        {
+            let Job::Data(command) = command else {
+                unreachable!()
+            };
+            // Capture the ordered sequence and wall time before admitting the
+            // next write. The worker checks namespace data in this same view.
+            let txn = Txn::begin_read_only(&db)?;
+            let sequence = txn.snapshot_seq();
+            let status = status.clone();
+            let metrics = metrics.clone();
+            let pubsub = pubsub.clone();
+            let flusher = flusher.clone();
+            let protocol = client_write.protocol;
+            let slots = collection_slots.clone();
+            let inline = requests.is_empty();
+            let task = async move {
+                let read = async {
+                    if (access.revision.is_some() && access.image != image)
+                        || !access.authorized(&txn).await?
+                    {
+                        return Ok(keyspace::revoked_token());
+                    }
+                    let epoch = if access.namespace == 0 {
+                        default_epoch
+                    } else {
+                        txn.resolve_epoch(access.namespace).await?
+                    };
+                    txn.set_epoch(epoch);
+                    let scope = Scope {
+                        epoch,
+                        namespace: NamespaceId(access.namespace),
+                    };
+                    let mut work = if inline {
+                        WorkBudget {
+                            rows: 64,
+                            temporary_bytes: 64 * 1024,
+                            reply_bytes: 64 * 1024,
+                            mutations: 0,
+                        }
+                    } else {
+                        WorkBudget::default()
+                    };
+                    let mut reply = keyspace::evaluate(&txn, scope, probe, now, &mut work)
+                        .await?
+                        .into_reply();
+                    if inline && collection_needs_large_budget(&reply) {
+                        // The engine can poll the cheap probe once. If it exhausts
+                        // that budget, yield before starting the normal probe.
+                        tokio::task::yield_now().await;
+                        let probe = collection_probe(&command).expect("collection read");
+                        reply =
+                            keyspace::evaluate(&txn, scope, probe, now, &mut WorkBudget::default())
+                                .await?
+                                .into_reply();
+                    }
+                    if !collection_needs_large_budget(&reply) {
+                        return Ok(reply);
+                    }
+                    // One pending collection read per connection bounds the wait
+                    // queue. Release engine admission before waiting for a slot.
+                    drop(publication.permits.take());
+                    let slot = slots
+                        .acquire_owned()
+                        .await
+                        .expect("collection slots stay open");
+                    let mut work = WorkBudget {
+                        rows: 131_072,
+                        temporary_bytes: MAX_COLLECTION_REPLY,
+                        reply_bytes: MAX_COLLECTION_REPLY,
+                        mutations: 0,
+                    };
+                    let effects = keyspace::evaluate(&txn, scope, command, now, &mut work).await?;
+                    let reply = effects.into_reply();
+                    let bound = reply.encoded_upper_bound();
+                    Ok::<_, StorageError>(if bound > MAX_COLLECTION_REPLY {
+                        keyspace::reply_limit()
+                    } else if bound > MAX_REPLY {
+                        let mut encoded = Vec::with_capacity(bound);
+                        reply.encode(&mut encoded, protocol);
+                        debug_assert!(encoded.len() <= bound);
+                        Reply::EncodedCollection(Bytes::from_owner(CollectionBuffer {
+                            encoded,
+                            _slot: slot,
+                        }))
+                    } else {
+                        reply
+                    })
+                };
+                let reply = tokio::select! {
+                    biased;
+                    _ = publication.response.closed() => return Ok(()),
+                    result = tokio::time::timeout_at((started + budget).into(), read) => {
+                        match result {
+                            Ok(result) => result?,
+                            Err(_) => Reply::error("TRYAGAIN Kvslate collection read timed out"),
+                        }
+                    }
+                };
+                drop(txn);
+                let result = Applied {
+                    effects: reply.into(),
+                    sequence,
+                    ttl_rewrite_bytes: 0,
+                    registration: None,
+                };
+                publication
+                    .publish(result, &flusher, status, budget, metrics, pubsub)
+                    .await
+            };
+            if inline {
+                // A hot small read can finish without a worker handoff. Move
+                // cold reads and further work off the engine on the first yield.
+                let mut task = Box::pin(task);
+                match poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx))).await {
+                    Poll::Ready(result) => result?,
+                    Poll::Pending => {
+                        publishes.spawn(task);
+                    }
+                }
+            } else {
+                publishes.spawn(task);
+            }
+            continue;
+        }
         if let Job::Data(DataCommand::String(StringCommand::Get(key))) = &command
             && access == Access::default()
             && point_read_slots != 0
@@ -731,8 +1070,17 @@ async fn run(
             {
                 Txn::begin_read_only(&db)?
             } else {
-                Txn::begin_capturing(&db, capture.enabled || replication.is_some())?
+                let mut txn = Txn::begin_capturing(&db, capture.enabled || replication.is_some())?;
+                txn.enable_key_counts();
+                txn.attach_key_counts(key_counts.clone());
+                txn
             };
+            if matches!(
+                &command,
+                Job::Data(DataCommand::Key(KeyCommand::RandomKey)) | Job::Exec(_) | Job::Script(_)
+            ) {
+                txn.attach_samples(samples.clone());
+            }
             if cluster.is_some() {
                 txn.enable_slot_index();
             }
@@ -818,11 +1166,12 @@ async fn run(
                 }
                 Job::ValidateAccess => Reply::Simple("OK").into(),
                 Job::Data(command) => {
-                    keyspace::evaluate(&txn, scope, command, now, &mut WorkBudget::default())
-                        .await?
+                    let mut work = direct_work(&command);
+                    keyspace::evaluate(&txn, scope, command, now, &mut work).await?
                 }
                 Job::Scan(scan) => cursors.page(&txn, scan, now).await?.into(),
-                Job::Keys(pattern) => crate::scan::keys(&txn, &pattern, now).await?.into(),
+                Job::Keys(_) => unreachable!(),
+                Job::KeyspaceInfo => txn.keyspace_info(access.namespace).await?.into(),
                 Job::Watch(keys, sender) => {
                     let registered = watches.register(&txn, keys, access.namespace, now).await?;
                     registration = Some((sender, registered));

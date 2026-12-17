@@ -187,12 +187,25 @@ pub(super) async fn evaluate(
                 } else {
                     count.min(max_len)
                 };
+                let reverse = rank < 0;
+                let (first, last) = if reverse {
+                    (hi - (scan - 1), hi)
+                } else {
+                    (lo, lo + (scan - 1))
+                };
+                let mut rows = txn
+                    .scan_field_range(key, generation, &index(first), &index(last), reverse)
+                    .await?;
                 for offset in 0..scan {
                     if offset == work.rows {
                         return Ok(operation_limit().into());
                     }
-                    let rank = if rank > 0 { offset } else { count - 1 - offset };
-                    if item_at(&context, generation, lo + rank).await? != value {
+                    let rank = if reverse { count - 1 - offset } else { offset };
+                    let (position, item) = rows.next().await?.ok_or(StorageError::Format)?;
+                    if position.as_ref() != index(lo + rank) {
+                        return Err(StorageError::Format);
+                    }
+                    if item != value {
                         continue;
                     }
                     if skip > 0 {
@@ -225,7 +238,10 @@ pub(super) async fn evaluate(
             if keep.is_empty() {
                 context.replace(None)?;
             } else if keep.start != 0 || keep.end != count {
-                if count - (keep.end - keep.start) > work.mutations {
+                let removed = count - (keep.end - keep.start);
+                if removed > work.mutations
+                    || removed as usize > work.temporary_bytes / list_key_bytes(key)
+                {
                     return Ok(operation_limit().into());
                 }
                 for rank in (0..keep.start).chain(keep.end..count) {
@@ -251,11 +267,14 @@ pub(super) async fn evaluate(
             }
             let mut items = Vec::with_capacity(count as usize);
             let mut size = 0;
+            let mut rows = txn
+                .scan_field_range(key, generation, &index(lo), &index(hi), false)
+                .await?;
             for rank in 0..count {
-                let item = txn
-                    .get_field(key, generation, &index(lo + rank))
-                    .await?
-                    .ok_or(StorageError::Format)?;
+                let (position, item) = rows.next().await?.ok_or(StorageError::Format)?;
+                if position.as_ref() != index(lo + rank) {
+                    return Err(StorageError::Format);
+                }
                 size += item.len();
                 if size > work.temporary_bytes {
                     return Ok(operation_limit().into());
@@ -279,6 +298,17 @@ pub(super) async fn evaluate(
             } else if removed > 0 {
                 if limit < 0 {
                     items.reverse();
+                }
+                let shifted = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(rank, (previous, _))| *rank as i64 != *previous);
+                let staged_bytes = shifted
+                    .map(|(_, (_, item))| list_key_bytes(key) + item.len())
+                    .sum::<usize>()
+                    + removed as usize * list_key_bytes(key);
+                if staged_bytes > work.temporary_bytes {
+                    return Ok(operation_limit().into());
                 }
                 for (rank, (previous, item)) in (0..).zip(items) {
                     if previous != rank {
@@ -304,18 +334,30 @@ pub(super) async fn evaluate(
             if range.end - range.start > work.rows {
                 return Ok(reply_limit().into());
             }
+            if range.is_empty() {
+                return Ok(Reply::Array(vec![]).into());
+            }
+            let mut rows = txn
+                .scan_field_range(
+                    key,
+                    generation,
+                    &index(lo + range.start),
+                    &index(lo + (range.end - 1)),
+                    false,
+                )
+                .await?;
             let mut items = Vec::new();
             let mut size = 16;
             for rank in range {
-                let item = txn
-                    .get_field(key, generation, &index(lo + rank))
-                    .await?
-                    .ok_or(StorageError::Format)?;
+                let (position, item) = rows.next().await?.ok_or(StorageError::Format)?;
+                if position.as_ref() != index(lo + rank) {
+                    return Err(StorageError::Format);
+                }
                 size += 16 + item.len();
                 if size > work.reply_bytes {
                     return Ok(reply_limit().into());
                 }
-                items.push(Reply::bulk(item));
+                items.push(Reply::bulk(Bytes::copy_from_slice(&item)));
             }
             Reply::Array(items)
         }
@@ -890,6 +932,11 @@ fn operation_limit() -> Reply {
     Reply::error("ERR Kvslate list operation exceeds its work limit")
 }
 
+fn list_key_bytes(key: &[u8]) -> usize {
+    // Include the generation, epoch, position and binary escaping.
+    40 + 2 * key.len()
+}
+
 fn position_limit() -> Reply {
     Reply::error("ERR Kvslate list position limit")
 }
@@ -1003,5 +1050,46 @@ mod tests {
             Some((i64::MAX, i64::MAX))
         );
         assert_eq!(right.extend(false, 1), None);
+    }
+
+    #[tokio::test]
+    async fn reverse_position_at_the_minimum_list_index() {
+        use super::{Bytes, Context, List, Reply, Scope, Txn, Value, WorkBudget, evaluate, index};
+        use slatedb::{Db, object_store::memory::InMemory};
+        use std::sync::Arc;
+
+        let db = Db::builder("list-min-position", Arc::new(InMemory::new()))
+            .build()
+            .await
+            .unwrap();
+        let txn = Txn::begin(&db).unwrap();
+        let key = b"list";
+        let generation = txn.allocate_generation().await.unwrap();
+        let value = Bytes::from_static(b"value");
+        txn.put_field(key, generation, &index(i64::MIN), value.clone())
+            .unwrap();
+        Context::load(&txn, key, 0)
+            .await
+            .unwrap()
+            .replace(Some(Value::List {
+                generation,
+                left: i64::MIN,
+                right: i64::MIN,
+            }))
+            .unwrap();
+        let context = Context::load(&txn, key, 0).await.unwrap();
+        let command = List::Position {
+            value,
+            rank: -1,
+            count: None,
+            max_len: 0,
+        };
+        let reply = evaluate(context, Scope::DEFAULT, command, &mut WorkBudget::default())
+            .await
+            .unwrap()
+            .into_reply();
+        assert_eq!(reply, Reply::Integer(0));
+        drop(txn);
+        db.close().await.unwrap();
     }
 }

@@ -6,7 +6,6 @@ use crate::storage::{
     Root, StorageError, Txn, Value,
 };
 use bytes::Bytes;
-use std::hash::{BuildHasher, RandomState};
 use subtle::ConstantTimeEq;
 
 pub(crate) fn wrong_type() -> Reply {
@@ -172,19 +171,14 @@ async fn evaluate_key(
     use KeyCommand::*;
     Ok(match command {
         DbSize { scan } => {
-            live_keys(
-                txn,
-                now,
-                work,
-                if scan {
-                    KeySample::Scan
-                } else {
-                    KeySample::Count
-                },
-            )
-            .await?
+            let count = txn.key_count(scope.epoch).await?;
+            if scan {
+                Reply::Simple("OK")
+            } else {
+                count.map_or(Reply::Bulk(None), |count| Reply::Integer(count.keys))
+            }
         }
-        RandomKey => live_keys(txn, now, work, KeySample::Random).await?,
+        RandomKey => Reply::Bulk(txn.random_key(scope.epoch, now).await?),
         Namespace { request, reserved } => namespace(txn, scope, request, &reserved).await?,
         Flush { all } => {
             if all {
@@ -442,44 +436,6 @@ async fn namespace(
             txn.put_namespace(&record).await?;
             Reply::Simple("OK")
         }
-    })
-}
-
-enum KeySample {
-    Scan,
-    Count,
-    Random,
-}
-
-async fn live_keys(
-    txn: &Txn,
-    now: i64,
-    work: &mut WorkBudget,
-    sample: KeySample,
-) -> Result<Reply, StorageError> {
-    let mut rows = txn.scan_roots(None).await?;
-    let random = RandomState::new();
-    let mut selected = None;
-    let mut count = 0;
-    while let Some((key, _, value)) = rows.next().await? {
-        if work.rows == 0 || key.len() + value.len() > work.temporary_bytes {
-            return Ok(Reply::error(
-                "ERR Kvslate keyspace scan exceeds its work limit",
-            ));
-        }
-        work.rows -= 1;
-        work.temporary_bytes -= key.len() + value.len();
-        if Root::decode(value)?.is_live(now) {
-            count += 1;
-            if matches!(sample, KeySample::Random) && random.hash_one(count).is_multiple_of(count) {
-                selected = Some(key);
-            }
-        }
-    }
-    Ok(match sample {
-        KeySample::Scan => Reply::Simple("OK"),
-        KeySample::Count => Reply::Integer(count as i64),
-        KeySample::Random => Reply::Bulk(selected),
     })
 }
 

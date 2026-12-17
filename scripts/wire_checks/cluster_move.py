@@ -178,6 +178,9 @@ def normal_moves(cluster):
         assert target.command("INCR", key) == (b":", 42)
         first_ack = time.monotonic()
         assert target.command("CLUSTER", "COUNTKEYSINSLOT", slot) == (b":", 129)
+        assert source.command("DBSIZE") == (b":", 0)
+        assert target.command("DBSIZE") == (b":", 129 * (attempt + 1))
+        assert target.command("RANDOMKEY")[1].startswith(b"{pause")
         assert target.command("MGET", *parts[::2]) == (b"*", [(b"$", b"x" * 256)] * 128)
         samples.append(((activation_reply - fence_reply) * 1000, (first_ack - before) * 1000))
         slots.append(slot)
@@ -186,6 +189,7 @@ def normal_moves(cluster):
         wait_for(target, new_replica)
         assert new_replica.command("READONLY") == OK
         assert new_replica.command("GET", key) == (b"$", b"42")
+        assert new_replica.command("DBSIZE") == (b":", 129 * (attempt + 1))
         assert old_replica.command("READONLY") == OK
         assert old_replica.command("GET", key) == moved(slot, cluster.addresses[1])
         assert observer.command("GET", key) == moved(slot, cluster.addresses[1])

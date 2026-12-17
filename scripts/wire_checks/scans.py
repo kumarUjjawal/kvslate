@@ -1,6 +1,7 @@
+from contextlib import ExitStack
 import tempfile
 
-from .runner import Client, daemon, reference
+from .runner import Client, daemon, frame, reference
 
 
 VECTORS = [
@@ -13,10 +14,34 @@ VECTORS = [
 
 
 def bounded(actual):
-    for offset in range(0, 4100, 500):
-        pairs = [part for i in range(offset, min(offset + 500, 4100)) for part in (f"bound:{i}", "x")]
+    count = 17000
+    for offset in range(0, count, 500):
+        pairs = [part for i in range(offset, min(offset + 500, count)) for part in (f"bound:{i:05}", "x")]
         assert actual.command("MSET", *pairs) == (b"+", b"OK")
-    assert actual.command("KEYS", "bound:*")[0] == b"-"
+    address = actual.sock.getpeername()
+    for protocol in (2, 3):
+        with Client(address) as client:
+            assert client.command("HELLO", protocol)[0] == (b"*" if protocol == 2 else b"%")
+            tag, keys = client.command("KEYS", "bound:*")
+            assert tag == b"*" and len(keys) == count
+            assert set(keys) == {(b"$", f"bound:{i:05}".encode()) for i in range(count)}
+    with ExitStack() as stack:
+        large = [stack.enter_context(Client(address)) for _ in range(3)]
+        for client in large:
+            client.sock.sendall(frame("KEYS", "bound:*"))
+        with Client(address) as small:
+            assert small.command("SELECT", 1) == (b"+", b"OK")
+            assert small.command("HSET", "small-scan:key", "field", "value") == (b":", 1)
+            assert small.command("KEYS", "small-scan:*") == (b"*", [(b"$", b"small-scan:key")])
+            assert small.command("HGETALL", "small-scan:key") == (b"*", [(b"$", b"field"), (b"$", b"value")])
+            assert small.command("DEL", "small-scan:key") == (b":", 1)
+        for client in large:
+            tag, keys = client.reply()
+            assert tag == b"*" and len(keys) == count
+    for offset in range(0, 1000, 100):
+        pairs = [part for i in range(offset, offset + 100) for part in (f"wide:{i:04}:" + "x" * 2200, "x")]
+        assert actual.command("MSET", *pairs) == (b"+", b"OK")
+    assert actual.command("KEYS", "wide:*") == (b"-", b"ERR Kvslate response exceeds its size limit")
 
 
 def scans():

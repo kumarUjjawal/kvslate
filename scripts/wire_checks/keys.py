@@ -130,6 +130,9 @@ def keyspace_transcript(address, implementation):
             while (count := client.command("DBSIZE")) != (b":", 1):
                 assert rocks and time.monotonic() < deadline, count
                 time.sleep(0.02)
+            tag, info = client.command("INFO", "keyspace")
+            assert tag == (b"$" if protocol == 2 else b"=")
+            assert b"keys=1,expires=0,avg_ttl=0" in info, (implementation, info)
             assert client.command("DBSIZE", "invalid")[0] == b"-"
             assert client.command("RANDOMKEY", KEY)[0] == b"-"
             assert client.command("WATCH", KEY) == OK
@@ -173,8 +176,10 @@ def keyspace_recovery():
                 assert client.command("DBSIZE") == (b":", 4096)
                 assert client.command("RANDOMKEY")[1].startswith(b"limit:")
                 assert client.command("SET", "overflow", "untouched") == OK
-                for args in (("DBSIZE",), ("DBSIZE", "SCAN"), ("RANDOMKEY",)):
-                    assert client.command(*args) == (b"-", b"ERR Kvslate keyspace scan exceeds its work limit")
+                assert client.command("DBSIZE") == (b":", 4097)
+                assert client.command("DBSIZE", "SCAN") == OK
+                tag, sampled = client.command("RANDOMKEY")
+                assert tag == b"$" and client.command("EXISTS", sampled) == (b":", 1)
                 assert client.command("GET", "overflow") == (b"$", b"untouched")
                 cursor = client.command("SCAN", 0, "COUNT", 1)[1][0][1]
                 assert cursor != b"0"
@@ -192,6 +197,140 @@ def keyspace_recovery():
             assert client.command("PTTL", KEY) == (b":", -1)
             assert client.command("GET", "limit:0001") == (b"$", None)
     print("keyspace counts, random keys, flushes, bounds and SIGKILL passed")
+
+
+def scanned_keys(client):
+    position = b"0"
+    keys = set()
+    while True:
+        tag, (cursor, page) = client.command("SCAN", position)
+        assert tag == b"*" and cursor[0] == b"$" and page[0] == b"*"
+        keys.update(key for tag, key in page[1] if tag == b"$")
+        position = cursor[1]
+        if position == b"0":
+            return keys
+
+
+def count_workload():
+    import random
+
+    rng = random.Random(3881)
+    settings = {**OPERATOR, "KVSLATE_PASSWORD": "default-secret"}
+    with tempfile.TemporaryDirectory() as data:
+        with daemon(data, **settings) as (_, address), Client(address) as client, Client(address) as tenant:
+            setup_operator(client)
+            assert client.command("NAMESPACE", "ADD", "count-fixture", "count-tenant") == OK
+            assert tenant.command("AUTH", "count-tenant") == OK
+            for i in range(180):
+                key = f"\x00{i % 23}"
+                dest = f"\xff{rng.randrange(23)}"
+                action = rng.choice(("SET", "DEL", "RENAME", "COPY", "MOVE", "PEXPIREAT", "EVAL"))
+                args = {
+                    "SET": (key, i), "DEL": (key,), "RENAME": (key, dest),
+                    "COPY": (key, dest, "REPLACE"), "MOVE": (key, 1),
+                    "PEXPIREAT": (key, 1),
+                    "EVAL": ("redis.call('SET',KEYS[1],ARGV[1]); return redis.call('DBSIZE')", 1, dest, i),
+                }[action]
+                reply = client.command(action, *args)
+                if action == "EVAL":
+                    assert reply == (b":", len(scanned_keys(client))), reply
+                if i % 11 == 0:
+                    assert tenant.command("SET", dest, i) == OK
+            assert client.command("MULTI") == OK
+            assert client.command("SET", "transaction-new", 1) == QUEUED
+            assert client.command("DBSIZE") == QUEUED
+            assert client.command("DEL", "transaction-new") == QUEUED
+            assert client.command("DBSIZE") == QUEUED
+            expected = len(scanned_keys(tenant))
+            assert tenant.command("DBSIZE") == (b":", expected)
+            tag, replies = client.command("EXEC")
+            count = (b":", len(scanned_keys(client)))
+            assert tag == b"*" and replies == [OK, (b":", count[1] + 1), (b":", 1), count]
+        for kill in (True, False):
+            with daemon(data, **settings) as (proc, address), Client(address) as client, Client(address) as tenant:
+                setup_operator(client)
+                assert tenant.command("AUTH", "count-tenant") == OK
+                assert tenant.command("DBSIZE") == (b":", expected)
+                assert f"db0:keys={expected},expires=0,avg_ttl=0".encode() in tenant.command("INFO", "keyspace")[1]
+                for db in (0, 1):
+                    assert client.command("SELECT", db) == OK
+                    assert client.command("DBSIZE") == (b":", len(scanned_keys(client)))
+                if kill:
+                    assert client.command("SET", "before-kill", "acknowledged") == OK
+                    proc.kill()
+                    assert proc.wait(timeout=20) == -9
+                else:
+                    assert client.command("GET", "before-kill") == (b"$", b"acknowledged")
+    print("persistent counts match full scans after a random workload, a restart and SIGKILL")
+
+
+def count_expiry():
+    with tempfile.TemporaryDirectory() as data, daemon(data) as (_, address), Client(address) as client:
+        assert client.command("SET", "persistent", "v") == OK
+        deadline_ms = time.time_ns() // 1_000_000 + 1500
+        for start in range(0, 512, 64):
+            client.sock.sendall(
+                frame("MULTI") + b"".join(
+                    frame("SET", f"expiration:{i:04}", "v", "PXAT", deadline_ms)
+                    for i in range(start, start + 64)
+                ) + frame("EXEC")
+            )
+            assert client.reply() == OK
+            assert [client.reply() for _ in range(64)] == [QUEUED] * 64
+            assert client.reply() == (b"*", [OK] * 64)
+        assert client.command("DBSIZE") == (b":", 513)
+        # Wait for the absolute deadline. Maintenance removes only 32 roots in a step.
+        time.sleep(max(0, (deadline_ms + 5 - time.time_ns() // 1_000_000) / 1000))
+        assert client.command("GET", "expiration:0511") == (b"$", None)
+        tag, stored = client.command("DBSIZE")
+        assert tag == b":" and 1 < stored <= 513
+        assert client.command("RANDOMKEY") == (b"$", b"persistent")
+        assert client.command("KEYS", "*") == (b"*", [(b"$", b"persistent")])
+        deadline = time.monotonic() + 10
+        while (count := client.command("DBSIZE")) != (b":", 1):
+            assert count[0] == b":" and time.monotonic() < deadline, count
+            time.sleep(0.02)
+    print("unswept roots remain in DBSIZE while RANDOMKEY and KEYS skip them")
+
+
+def count_rollback(baseline):
+    import subprocess
+
+    from .runner import admin, fixture_env
+
+    with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as restored:
+        with daemon(data, binary=baseline) as (_, address), Client(address) as client:
+            for start in range(0, 9000, 500):
+                pairs = [part for i in range(start, start + 500) for part in (f"legacy:{i:05}", "v")]
+                assert client.command("MSET", *pairs) == OK
+        checkpoint = admin(data, {}, "checkpoint")
+        with daemon(data) as (proc, address), Client(address) as client:
+            assert client.command("DBSIZE") == (b"$", None)
+            assert client.command("DEL", "legacy:00000", "legacy:08999") == (b":", 2)
+            assert client.command("SET", "legacy:00000b", "v") == OK
+            assert client.command("SET", "legacy:08999b", "v") == OK
+            proc.kill()
+            assert proc.wait(timeout=20) == -9
+        old = subprocess.run([baseline], env=fixture_env(data, {}), capture_output=True, timeout=20)
+        assert old.returncode != 0 and b"READY" not in old.stdout and b"Error: Format" in old.stderr, old
+        with daemon(data) as (_, address), Client(address) as client:
+            deadline = time.monotonic() + 10
+            while (reply := client.command("DBSIZE")) == (b"$", None):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert reply == (b":", len(scanned_keys(client))) == (b":", 9000)
+            assert client.command("EXISTS", "legacy:00000b", "legacy:08999b") == (b":", 2)
+        assert admin(data, {}, "restore", checkpoint, "kvslate", "--local-dir", restored).startswith("restored ")
+        with daemon(restored, binary=baseline) as (_, address), Client(address) as client:
+            assert client.command("EXISTS", "legacy:00000", "legacy:08999") == (b":", 2)
+            assert client.command("EXISTS", "legacy:00000b", "legacy:08999b") == (b":", 0)
+        with daemon(restored) as (_, address), Client(address) as client:
+            deadline = time.monotonic() + 10
+            while b"db0:keys=9000,expires=0" not in client.command("INFO", "keyspace")[1]:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert client.command("DBSIZE") == (b":", 9000)
+    print("count activation resumes after SIGKILL and the old binary opens a restored pre-upgrade checkpoint")
 
 
 def epoch_rollback(baseline):
@@ -350,7 +489,9 @@ def relocation_check():
                 for start in range(0, 4088, 512):
                     values = range(start, min(start + 512, 4088))
                     assert client.command("SIADD", "large-si", *values) == (b":", len(values))
-                assert client.command("RENAME", "large-si", "previous") == error
+                assert client.command("MULTI") == OK
+                assert client.command("RENAME", "large-si", "previous") == QUEUED
+                assert client.command("EXEC") == (b"*", [error])
                 assert client.command("SICARD", "large-si") == (b":", 4088)
                 assert client.command("GET", "previous") == (b"$", b"preserve\xff")
 
@@ -883,11 +1024,16 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline-binary")
+    parser.add_argument("--count-baseline-binary")
     parser.add_argument("--namespace-baseline-binary")
     parser.add_argument("--group", choices=["all", "flush", "relocate", "portable", "namespace", "move"], default="all")
     args = parser.parse_args()
     if args.group in ("all", "flush"):
         keyspace_recovery()
+        count_workload()
+        count_expiry()
+        if args.count_baseline_binary:
+            count_rollback(args.count_baseline_binary)
         if args.baseline_binary:
             epoch_rollback(args.baseline_binary)
     if args.group in ("all", "relocate"):

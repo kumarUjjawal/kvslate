@@ -14,7 +14,9 @@
 
 ## Limits and Redis differences
 
-- Random commands accept up to 4,096 live members and 4,096 results.
-- Set algebra allows up to 4,096 scans and lookups in total. Store forms allow up to 4,096 member writes.
-- Temporary data, encoded member keys for stores, and replies have 2 MiB limits. A failed store does not change the destination.
+- For direct `SMEMBERS` and `SRANDMEMBER`, the [collection snapshot limits](../architecture.md#limits) apply.
+- If a direct `SPOP` has a count, it accepts up to 8,192 live members and results. The single-member form uses a 4,096-member limit.
+- Direct set algebra store commands allow up to 8,192 scans and lookups in total and up to 8,192 member writes. Set algebra read commands use a 4,096-row limit.
+- Inside `MULTI`/`EXEC` and Lua, set writes use a 4,096-row limit.
+- For these writes and for set algebra reads, temporary data, encoded member keys for writes, and replies have 2 MiB limits. If a store fails, the destination stays the same.
 - A scan token works one time and expires. Clients that use Redis cursors must use the Kvslate rules.

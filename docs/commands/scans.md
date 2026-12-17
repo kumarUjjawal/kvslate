@@ -23,4 +23,6 @@ An invalid token returns an error. Redis cursors have different lifetimes and pa
 A page examines up to 128 rows, plus lookahead. `COUNT` can reduce the work.
 Kvslate holds up to 1,024 active tokens and 16 MiB of cursor data.
 A pattern can use up to 127 bytes. Patterns match binary data.
-`KEYS` allows up to 16,384 examined rows, 4,096 matches, and 2 MiB of reply data.
+`KEYS` examines up to 131,072 rows and 64 MiB of encoded rows. If the sampling index is ready, it reads key names without reading values. It allows up to 2 MiB of reply data.
+
+Each `KEYS` scan uses a snapshot at its position in the request order. If the scan needs more than 128 rows, it uses one of two dedicated slots. If both slots are in use, the scan waits within the command time limit. Use `SCAN` to read a keyspace that exceeds these limits.

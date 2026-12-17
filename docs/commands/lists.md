@@ -33,8 +33,10 @@ In the stored list, a missing projection becomes an empty string. `SORT_RO` reje
 
 ## Limits and Redis differences
 
-- List scans and mutations use a 4,096-row limit. `LTRIM` can remove the whole list. To do this, it retires the generation of the list.
-- `LREM` and insertion work also have a 2 MiB byte limit. `SORT` counts source rows and lookup reads toward its work limit.
+- For direct `LRANGE` and `LPOS`, the [collection snapshot limits](../architecture.md#limits) apply.
+- Direct `LREM` examines up to 8,192 rows. Direct `LTRIM` can remove up to 8,192 items from part of a list. Inside `MULTI`/`EXEC` and Lua, these commands use a 4,096-row limit.
+- If `LTRIM` removes all items, it retires the generation of the list.
+- `LREM`, partial `LTRIM`, and insertion work use a 2 MiB byte limit. List pops, `LINSERT`, and `SORT` use a 4,096-row limit. `SORT` counts source rows and lookup reads toward this limit.
 - `LSET` validates the full signed index. Redis 7.2 can wrap some indexes beyond the signed 32-bit range.
 - `SORT ALPHA` compares full binary strings. The comparison includes bytes after a zero byte. Equal weights sort by member bytes.
 - `SORT BY nosort` uses storage order for sets. Numeric sort accepts decimal scores and infinity.

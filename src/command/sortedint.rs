@@ -13,7 +13,7 @@ pub(crate) enum SortedInt {
     Range(Range),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Range {
     pub(crate) bounds: RangeInclusive<u64>,
     pub(crate) offset: u64,

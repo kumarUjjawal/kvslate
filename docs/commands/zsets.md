@@ -40,5 +40,13 @@ Scores outside the geographic encoding range return missing coordinates.
 
 ## Limits
 
-Ranges, pops, algebra, and geo searches use a 4,096-row work limit. For algebra, this limit includes membership checks.
-The temporary data, write, and reply limits also apply. A failed operation leaves both sorted-set indexes unchanged.
+For direct range reads, `ZCOUNT`, `ZLEXCOUNT`, `ZRANK`, and `ZREVRANK`, the [collection snapshot limits](../architecture.md#limits) apply.
+
+Direct range removals, range stores, algebra stores, and `ZPOPMIN` or `ZPOPMAX` with a count use an 8,192-row work limit.
+For algebra, this limit includes membership checks.
+Sample reads, algebra reads, other pops, and geo searches use a 4,096-row work limit.
+Inside `MULTI`/`EXEC` and Lua, these commands use a 4,096-row work limit.
+
+The 2 MiB temporary data and reply limits apply to these writes and to the reads with a 4,096-row limit.
+Range removals, pops, and stores also use a 4 MiB limit on index write data.
+If an operation fails, both sorted-set indexes stay the same.

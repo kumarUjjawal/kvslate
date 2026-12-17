@@ -48,7 +48,7 @@ If cluster mode and replication are off, `CLUSTER`, `ASKING`, `READONLY`, and `R
 - A primary accepts ownership changes for its own slots only through a durable transfer.
 - A higher version can add replicas.
 
-Slot enumeration can examine a maximum of 4,096 index rows and 2 MiB of encoded index data. If slot enumeration cannot finish in these limits, it returns an error.
+Slot enumeration can examine a maximum of 4,096 index rows and 2 MiB of encoded index data. If slot enumeration cannot finish in these limits, it returns an error. These commands check the deadline on each slot entry.
 
 ## Client routing
 
@@ -56,7 +56,7 @@ A client must send a keyed command to the primary that owns the slot. A differen
 
 All keys in a multi-key command or transaction must be in the same slot. The server rejects cross-slot commands before evaluation. Scripts and functions must declare their keys. An undeclared access discards all writes in the invocation. It also discards all writes in the transaction that contains the invocation.
 
-Cluster mode uses DB 0. `SCAN`, `KEYS`, `DBSIZE`, and function catalogs apply to the local shard. `SSUBSCRIBE` and `SPUBLISH` route by the slot of the channel. They work on the primary that owns this slot. `SUNSUBSCRIBE` removes local subscriptions.
+Cluster mode uses DB 0. `SCAN`, `KEYS`, `DBSIZE`, `RANDOMKEY`, and function catalogs apply to the local shard. `SSUBSCRIBE` and `SPUBLISH` route by the slot of the channel. They work on the primary that owns this slot. `SUNSUBSCRIBE` removes local subscriptions.
 
 If cluster mode and replication are off, `SPUBLISH` sends a message to local shard subscribers.
 

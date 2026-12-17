@@ -151,9 +151,9 @@ def local_limits(client):
     assert client.command("SIREVRANGE", big, 0, 0) == members(*range(4096, 0, -1))
     assert client.command("SIADD", big, 4097) == (b":", 1)
     assert client.command("SICARD", big) == (b":", 4097)
-    assert client.command("SIRANGE", big, 0, 0) == LIMIT
-    assert client.command("SIREVRANGE", big, 4096, 1) == LIMIT
-    assert client.command("SIRANGEBYVALUE", big, 1, 4097) == LIMIT
+    assert client.command("SIRANGE", big, 0, 0) == members(*range(1, 4098))
+    assert client.command("SIREVRANGE", big, 4096, 1) == members(1)
+    assert client.command("SIRANGEBYVALUE", big, 1, 4097) == members(*range(1, 4098))
     assert client.command("SIRANGEBYVALUE", big, 4096, 4097) == members(4096, 4097)
     assert client.command("SIREVRANGEBYVALUE", big, 4097, 4096) == members(4097, 4096)
     assert client.command("SIRANGE", big, 0, 1, "CURSOR", 4096) == members(4097)

@@ -58,6 +58,7 @@ impl Txn {
             self.put(codec::GENERATION, high_water.to_be_bytes().to_vec())?;
         }
         self.enable_slot_index();
+        self.enable_key_counts();
         let mut keys = BTreeSet::new();
         let mut rows = 0;
         while image.has_remaining() {

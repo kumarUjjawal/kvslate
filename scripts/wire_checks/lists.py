@@ -53,8 +53,10 @@ def bounded(actual):
         keys = [f"bound:{i}" for i in range(offset, min(offset + 1000, 4100))]
         assert actual.command("RPUSH", "bounded-list", *keys) == (b":", offset + len(keys))
 
-    assert actual.command("LREM", "bounded-list", 0, "bound:0")[0] == b"-"
-    assert actual.command("LTRIM", "bounded-list", 0, 0)[0] == b"-"
+    assert actual.command("MULTI") == (b"+", b"OK")
+    assert actual.command("LREM", "bounded-list", 0, "bound:0") == (b"+", b"QUEUED")
+    assert actual.command("LTRIM", "bounded-list", 0, 0) == (b"+", b"QUEUED")
+    assert actual.command("EXEC") == (b"*", [WORK_LIMIT, WORK_LIMIT])
     assert actual.command("LLEN", "bounded-list") == (b":", 4100)
     assert actual.command("LRANGE", "bounded-list", 0, 0) == (b"*", [(b"$", b"bound:0")])
 
@@ -209,7 +211,7 @@ def editing_limits(client):
         end = min(offset + 1000, 4097)
         assert client.command("RPUSH", key, *range(offset, end)) == (b":", end)
     assert client.command("LPOS", key, 4095, "MAXLEN", 4096) == (b":", 4095)
-    assert client.command("LPOS", key, 4096, "COUNT", 1) == WORK_LIMIT
+    assert client.command("LPOS", key, 4096, "COUNT", 1) == array((b":", 4096))
     assert client.command("LPOS", key, 4096, "MAXLEN", 4096) == (b"$", None)
     assert client.command("LINSERT", key, "AFTER", 4096, "overflow") == WORK_LIMIT
     assert client.command("LINSERT", key, "BEFORE", 4095, "overflow") == WORK_LIMIT

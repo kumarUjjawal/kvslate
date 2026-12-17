@@ -476,7 +476,7 @@ def fault_checks(baseline):
         data = Path(directory) / "source"
         rollback = Path(directory) / "rollback"
         rollback.mkdir()
-        with daemon(data) as (_, address), Client(address) as client:
+        with daemon(data, binary=baseline or DEFAULT_BINARY) as (_, address), Client(address) as client:
             assert client.command("SET", "legacy", b"\xff\x00", "PXAT", 2_100_000_000_000) == OK
         refuse_open(data, SETTINGS, b"cluster activation requires an empty")
         checkpoint = admin(data, {}, "checkpoint")

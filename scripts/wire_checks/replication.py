@@ -146,12 +146,18 @@ def snapshot(client, address, trust):
     values[query] = tag, [(entry, owner, count) for _, (entry, owner, _idle, count) in pending]
     tag, keys = good(client, "KEYS", "*")
     values["keys"] = tag, sorted(keys)
+    values["count"] = good(client, "DBSIZE")
+    assert values["count"] == (b":", len(keys))
+    sampled = good(client, "RANDOMKEY")
+    assert sampled in keys
     values["namespace_default"] = good(client, "GET", "same")
     with Client(address, trust) as tenant:
         auth(tenant, TENANT)
         values["namespace_tenant"] = good(tenant, "GET", "same"), good(tenant, "PEXPIRETIME", "same")
+        values["namespace_count"] = good(tenant, "DBSIZE")
     assert client.command("SELECT", 2) == OK
     values["database_two"] = good(client, "GET", "same")
+    values["database_two_count"] = good(client, "DBSIZE")
     assert client.command("SELECT", 0) == OK
     return values
 

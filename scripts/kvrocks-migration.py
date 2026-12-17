@@ -1130,8 +1130,12 @@ def main():
                     )
                     with Client(staging) as c:
                         bootstrap(c)
-                        large = b"pilot:\0\xff" + bytes(4) + b"\r\n"
-                        assert c.command("HGETALL", large)[0] == b"-"
+                        large, fields, _ = next(records(args.keys, args.seed, deadline, mixed=True))
+                        tag, items = c.command("HGETALL", large)
+                        assert tag == b"*" and len(items) == 2 * len(fields)
+                        assert all(kind == b"$" for kind, _ in items)
+                        values = [value for _, value in items]
+                        assert dict(zip(values[::2], values[1::2], strict=True)) == fields
                     process.kill()
                     assert process.wait(timeout=20) == -9
                 print("SIGKILL confirmed", flush=True)

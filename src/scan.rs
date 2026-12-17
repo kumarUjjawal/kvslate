@@ -3,6 +3,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tokio::sync::Semaphore;
 
 use crate::collections::zsets::decode_score;
 use crate::command::scans::{CollectionKind, Scan};
@@ -254,30 +255,47 @@ async fn root_rows(
     txn.scan_roots(after).await
 }
 
-pub(crate) async fn keys(txn: &Txn, pattern: &Glob, now: i64) -> Result<Reply, StorageError> {
-    const MAX_EXAMINED: usize = 16_384;
-    const MAX_MATCHES: usize = 4096;
-
-    let mut rows = root_rows(txn, None).await?;
+pub(crate) async fn keys(
+    txn: &Txn,
+    pattern: &Glob,
+    now: i64,
+    slots: &Semaphore,
+) -> Result<Reply, StorageError> {
+    const SMALL_SCAN_ROWS: usize = 128;
+    const MAX_EXAMINED: usize = 131_072;
+    const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+    let mut rows = txn.scan_key_names(now).await?;
     let mut items = Vec::new();
-    let mut bytes = 16;
-    for _ in 0..MAX_EXAMINED {
-        let Some((name, _, value)) = rows.next().await? else {
+    let mut reply_bytes = 16;
+    let mut scan_bytes = 0;
+    let mut _slot = None;
+    for examined in 0..=MAX_EXAMINED {
+        let Some((name, bytes)) = rows.next().await? else {
             return Ok(Reply::Array(items));
         };
-        if pattern.matches(&name) && Root::decode(value)?.is_live(now) {
-            bytes += 16 + name.len();
-            if items.len() == MAX_MATCHES || bytes > MAX_REPLY {
+        scan_bytes += bytes;
+        if examined == MAX_EXAMINED || scan_bytes > MAX_SCAN_BYTES {
+            break;
+        }
+        if examined == SMALL_SCAN_ROWS {
+            _slot = Some(slots.acquire().await.expect("key scan slots remain open"));
+        }
+        if (examined + 1).is_multiple_of(128) {
+            tokio::task::yield_now().await;
+        }
+        if let Some(name) = name
+            && pattern.matches(&name)
+        {
+            // A bulk string has a decimal length and five framing bytes.
+            let digits = name.len().max(1).ilog10() as usize + 1;
+            reply_bytes += name.len() + digits + 5;
+            if reply_bytes > MAX_REPLY {
                 return Ok(crate::keyspace::reply_limit());
             }
             items.push(Reply::bulk(name));
         }
     }
-    if rows.next().await?.is_none() {
-        Ok(Reply::Array(items))
-    } else {
-        Ok(Reply::error("ERR Kvslate KEYS exceeds its work limit"))
-    }
+    Ok(Reply::error("ERR Kvslate KEYS exceeds its work limit"))
 }
 
 fn reply(cursor: u64, items: Vec<Reply>) -> Reply {
@@ -404,6 +422,54 @@ mod tests {
             panic!("expected bulk cursor")
         };
         std::str::from_utf8(&token).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn keys_wait_for_large_scan_slots_and_skip_them_for_a_small_scope() {
+        let db = Db::open("keys-queue", Arc::new(InMemory::new()))
+            .await
+            .unwrap();
+        let writer = Txn::begin(&db).unwrap();
+        let value = Root::string(Bytes::from_static(b"value"));
+        for number in 0..129 {
+            writer
+                .replace_root(number.to_string().as_bytes(), None, Some(&value))
+                .unwrap();
+        }
+        writer
+            .replace_root_at(1, b"small", None, Some(&value))
+            .unwrap();
+        writer.commit().await.unwrap();
+
+        let slots = Semaphore::new(0);
+        let pattern = Glob::compile(b"*").unwrap();
+        let small = Txn::begin_read_only(&db).unwrap();
+        small.set_epoch(1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), keys(&small, &pattern, 0, &slots))
+                .await
+                .unwrap()
+                .unwrap(),
+            Reply::Array(vec![Reply::bulk("small")]),
+        );
+
+        let large = Txn::begin_read_only(&db).unwrap();
+        let scan = keys(&large, &pattern, 0, &slots);
+        tokio::pin!(scan);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut scan)
+                .await
+                .is_err()
+        );
+        slots.add_permits(1);
+        let Reply::Array(result) = tokio::time::timeout(Duration::from_secs(2), scan)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected key names");
+        };
+        assert_eq!(result.len(), 129);
     }
 
     #[tokio::test]
