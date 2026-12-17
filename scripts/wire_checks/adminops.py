@@ -175,10 +175,12 @@ def checkpoint_order():
         records = re.sub(r"\x1b\[[0-9;]*m", "", log.read_text())
         ids = re.findall(r"background checkpoint completed.*?id=([0-9a-f-]+)", records)
         assert len(ids) == 1, records
-        assert admin(data, SETTINGS, "restore", ids[0], "restored") == "restored 1 rows"
+        assert admin(data, SETTINGS, "restore", ids[0], "restored") == "restored 2 rows"
+        # The copied rows are the key and the key count of its database.
         with daemon(data, KVSLATE_LOCAL_PREFIX="restored") as (_, address), Client(address) as client:
             assert client.command("GET", "in-checkpoint") == (b"$", b"1")
             assert client.command("GET", "after-checkpoint") == (b"$", None)
+            assert client.command("DBSIZE") == (b":", 1)
 
 
 def interrupted_checkpoint():

@@ -16,6 +16,10 @@ cargo build --locked --bins
 for check in skeleton strings hashes resp3 scans transactions collections; do
     python3 scripts/check.py "$check"
 done
+# The cluster families run below with their fault cases.
+for family in sets lists zsets keys json streams stream_groups bloom sortedint tdigest timeseries pubsub scripting search adminops changes; do
+    PYTHONPATH=scripts python3 -m "wire_checks.$family"
+done
 python3 scripts/qualification-check.py
 python3 scripts/tls-check.py
 python3 scripts/backup-check.py
