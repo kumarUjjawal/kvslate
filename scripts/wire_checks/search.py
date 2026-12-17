@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+import json
 from pathlib import Path
 import random
 import struct
@@ -112,8 +113,37 @@ def differential():
                     c.command("HELLO", proto)
                     registry(c, proto)
                 run_reference_contract(local, pin, proto)
+                tag_literals(local, pin, proto)
     print("search: pinned TAG/NUMERIC contract and all nine names passed in RESP2 and RESP3")
 
+
+
+def tag_literals(local, pin, proto):
+    index = f"tag-literals-{proto}"
+    prefix = index + ":"
+    terms = ["3.1415926", "-03.10e+02", "a.b", "a-b", "a:b", "a+b", "a/b", "a@b", "a*b", "a_b", "12a"]
+    for client in (pin, local):
+        ok(client, *create(index, prefix))
+        for n, term in enumerate(terms):
+            assert client.command("HSET", prefix + str(n), "tag", term) == (b":", 1)
+    ready(local, index)
+    for n, term in enumerate(terms):
+        expected = [(prefix + str(n)).encode()]
+        for suffix in (json.dumps(term), term):
+            args = ("FT.SEARCH", index, "@tag:{" + suffix + "}")
+            valid = suffix != term or n in (0, 1, 9)
+            pinned = pin.command(*args)
+            actual = local.command(*args)
+            assert (keys(pinned) == expected if valid else pinned[0] == b"-"), (args, pinned)
+            if valid or n == 10:
+                assert actual[0] == b"*" and keys(actual) == expected, (args, actual)
+            else:
+                assert actual[0] == b"-", (args, actual)
+        escaped = "".join(c if c.isalnum() else "\\" + c for c in term)
+        args = ("FT.SEARCH", index, "@tag:{" + escaped + "}")
+        result = local.command(*args)
+        assert keys(result) == expected, (args, result)
+    assert pin.command("FT.SEARCH", index, r"@tag:{3\.1415926}")[0] == b"-"
 
 
 def pin_vector_contract(pin):
@@ -341,8 +371,8 @@ def scopes_and_exec():
                     blue.command("HELLO", proto)
                     args = [
                         ("WATCH", "doc:a"), ("MULTI",),
-                        ("HSET", "doc:a", "tag", "violet"), ("FT.SEARCH", "idx", "@tag:{violet}"),
-                        ("RENAME", "doc:a", "doc:b"), ("FT.SEARCH", "idx", "@tag:{violet}"),
+                        ("HSET", "doc:a", "tag", "3.1415926"), ("FT.SEARCH", "idx", "@tag:{3.1415926}"),
+                        ("RENAME", "doc:a", "doc:b"), ("FT.SEARCH", "idx", r"@tag:{3\.1415926}"),
                         ("RENAME", "doc:b", "doc:a"), ("EXEC",),
                     ]
                     replies = pipeline(blue, args)
@@ -363,9 +393,9 @@ def scopes_and_exec():
                 assert blue.command("EXEC")[1].startswith(b"EXECABORT")
                 assert blue.command("EVAL", "return redis.call('FT.CREATE','script','SCHEMA')", 0)[0] == b"-"
                 assert blue.command("FT.INFO", "script") == MISSING
-                assert blue.command("EVAL", "redis.call('HSET',KEYS[1],'tag','indigo');"
-                                    "return redis.call('FT.SEARCH','idx','@tag:{indigo}')", 1, "doc:a")[0] == b"*"
-                assert keys(blue.command("FT.SEARCH", "idx", "@tag:{indigo}")) == [b"doc:a"]
+                assert blue.command("EVAL", "redis.call('HSET',KEYS[1],'tag','3.1415926');"
+                                    "return redis.call('FT.SEARCH','idx','@tag:{3.1415926}')", 1, "doc:a")[0] == b"*"
+                assert keys(blue.command("FT.SEARCH", "idx", "@tag:{3.1415926}")) == [b"doc:a"]
                 ok(blue, "FLUSHDB")
                 assert blue.command("FT.SEARCH", "idx", "*") == EMPTY
                 assert keys(red.command("FT.SEARCH", "idx", "*")) == [b"doc:a"]

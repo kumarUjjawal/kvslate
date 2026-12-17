@@ -40,6 +40,8 @@ Kvslate reserves the names `*` and `__namespace`.
 - `DBSIZE` and `RANDOMKEY` scan up to 4,096 roots and 2 MiB. These limits include expired records.
 - `FLUSHALL` requires the operator. `FLUSHDB` accepts the operator or the namespace token. A flush also invalidates watches on missing keys.
 - Relocation and restore can stage up to 4,087 child rows within a 2 MiB work limit. A sorted-set member uses two child rows.
+- `COPY`, `RENAME`, `RENAMENX`, `MOVE`, and `MOVEX` support Bloom filters and sorted integers.
 - `RESTORE` supports Redis payloads for strings, hashes, sets, lists, sorted sets, and supported streams. It rejects `IDLETIME` and `FREQ`.
 - Kvslate uses its own RDB module payloads for JSON, t-digest, and time series. For portability limits, see the page of each family.
 - `DUMP` rejects hashes with live field deadlines. `RESTORE` rejects hash-field expiry payloads.
+- `DUMP` exports a sorted integer value as a set of decimal strings. `RESTORE` loads these strings into an ordinary set.

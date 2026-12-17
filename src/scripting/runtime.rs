@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::resp::{MAX_ARGS, MAX_FRAME, Protocol, Reply};
 
-use super::{COMMAND_LIMIT, Control, MAX_COMMANDS, digest, replies};
+use super::{COMMAND_LIMIT, Control, MAX_COMMANDS, digest, helpers, replies};
 
 pub(super) const MAX_SOURCE: usize = 128 * 1024;
 const MEMORY: usize = 4 * 1024 * 1024;
@@ -148,25 +148,17 @@ impl Runtime {
                 return raw_tostring(value)
             end
         "#).exec()?;
-        let budget = Cell::new(INSTRUCTIONS);
         let failure = Rc::new(Cell::new(None));
-        let hook_failure = failure.clone();
-        let hook_control = control.clone();
+        let budget = helpers::Budget {
+            instructions: Rc::new(Cell::new(INSTRUCTIONS)),
+            failure: failure.clone(),
+            control: control.clone(),
+        };
+        let hook_budget = budget.clone();
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
             move |_, _| {
-                if let Some(message) = hook_failure.get() {
-                    return Err(error(message));
-                }
-                if hook_control.killed() {
-                    return Err(error("Script killed by user"));
-                }
-                let remaining = budget.get().saturating_sub(HOOK_INTERVAL);
-                budget.set(remaining);
-                if remaining == 0 {
-                    hook_failure.set(Some("Kvslate script instruction limit exceeded"));
-                    return Err(error("Kvslate script instruction limit exceeded"));
-                }
+                hook_budget.charge(HOOK_INTERVAL)?;
                 Ok(VmState::Continue)
             },
         )?;
@@ -236,6 +228,7 @@ impl Runtime {
             "sha1hex",
             lua.create_function(|_, bytes: mlua::String| Ok(digest(&bytes.as_bytes())))?,
         )?;
+        helpers::install(&lua, &redis, budget)?;
         globals.raw_set("redis", redis)?;
         let protected: Function = lua.load(r#"
             local raw_pcall = pcall

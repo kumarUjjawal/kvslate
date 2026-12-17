@@ -216,16 +216,11 @@ impl Traffic {
     pub(crate) fn info(
         &self,
         sections: &[Bytes],
-        clients: ClientCounts,
+        clients: Option<ClientCounts>,
         replication: Option<&str>,
         cluster_enabled: bool,
         persistence: crate::admin::Persistence,
     ) -> Reply {
-        let ClientCounts {
-            connected,
-            monitors,
-            pubsub_slow_disconnects,
-        } = clients;
         let includes = |section: &[u8]| info_includes(sections, section);
         let mut text = String::new();
         if includes(b"server") {
@@ -250,14 +245,25 @@ impl Traffic {
                 uptime / 86_400,
             );
         }
-        if includes(b"clients") {
+        if let Some(ClientCounts {
+            connected,
+            monitors,
+            ..
+        }) = clients
+            && includes(b"clients")
+        {
             let max_clients = crate::server::MAX_CONNECTIONS;
             let _ = write!(
                 text,
                 "# Clients\r\nconnected_clients:{connected}\r\nmaxclients:{max_clients}\r\nmonitor_clients:{monitors}\r\n\r\n",
             );
         }
-        if includes(b"stats") {
+        if let Some(ClientCounts {
+            pubsub_slow_disconnects,
+            ..
+        }) = clients
+            && includes(b"stats")
+        {
             let _ = write!(
                 text,
                 "# Stats\r\ntotal_connections_received:{}\r\nrejected_connections:{}\r\n\
@@ -270,7 +276,7 @@ impl Traffic {
                 self.output_bytes.load(Relaxed),
             );
         }
-        if includes(b"persistence") {
+        if clients.is_some() && includes(b"persistence") {
             let _ = write!(
                 text,
                 "# Persistence\r\nrdb_last_save_time:{}\r\nrdb_bgsave_in_progress:{}\r\nrdb_last_bgsave_status:{}\r\n\r\n",

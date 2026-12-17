@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use std::ops::Range;
 
-use crate::command::strings::DeleteCondition;
+use crate::command::strings::StringCondition;
 
 use crate::command::{
     integer, invalid_int,
@@ -728,25 +728,31 @@ async fn compare_string(
 async fn delex(
     txn: &Txn,
     key: &[u8],
-    condition: Option<DeleteCondition>,
+    condition: Option<StringCondition>,
     now: i64,
 ) -> Result<Reply, StorageError> {
     let live = txn.load_live(key, now).await?;
     match string_value(live.as_ref()) {
-        Ok(Some(value))
-            if condition.as_ref().is_none_or(|condition| match condition {
-                DeleteCondition::Value { expected, equal } => (value == expected) == *equal,
-                DeleteCondition::Digest { expected, equal } => {
-                    let digest = format!("{:016x}", digest::xxh3(value));
-                    digest.as_bytes().eq_ignore_ascii_case(expected) == *equal
-                }
-            }) =>
-        {
+        Ok(Some(value)) if condition.as_ref().is_none_or(|c| c.matches(Some(value))) => {
             txn.replace_root(key, live.as_ref(), None)?;
             Ok(Reply::Integer(1))
         }
         Ok(_) => Ok(Reply::Integer(0)),
         Err(reply) => Ok(reply),
+    }
+}
+
+impl StringCondition {
+    fn matches(&self, value: Option<&Bytes>) -> bool {
+        match self {
+            Self::Value { expected, equal } => (value == Some(expected)) == *equal,
+            Self::Digest { expected, equal } => {
+                value.is_some_and(|value| {
+                    let actual = format!("{:016x}", digest::xxh3(value));
+                    actual.as_bytes().eq_ignore_ascii_case(expected)
+                }) == *equal
+            }
+        }
     }
 }
 
@@ -981,6 +987,14 @@ async fn set(
     }
     let previous = txn.get_root(&key).await?;
     let live = previous.as_ref().filter(|root| root.is_live(now));
+    let comparison_failed = if let Some(comparison) = options.comparison {
+        match string_value(live) {
+            Ok(value) => !comparison.matches(value),
+            Err(reply) => return Ok(reply),
+        }
+    } else {
+        false
+    };
     let mut reply = Reply::Simple("OK");
     if options.get {
         reply = string_reply(live.cloned(), true);
@@ -988,7 +1002,8 @@ async fn set(
             return Ok(reply);
         }
     }
-    if (options.existence == Existence::Missing && live.is_some())
+    if comparison_failed
+        || (options.existence == Existence::Missing && live.is_some())
         || (options.existence == Existence::Present && live.is_none())
     {
         return Ok(if options.get {

@@ -21,7 +21,7 @@ pub(crate) enum StringCommand {
     Lcs(Bytes, Bytes, LcsReply),
     MsetConditional(Vec<(Bytes, Bytes)>, SetOptions),
     Compare(Bytes, Bytes, CompareAction),
-    Delex(Bytes, Option<DeleteCondition>),
+    Delex(Bytes, Option<StringCondition>),
     AddFloat(Bytes, f64),
     GetBit(Bytes, u32),
     SetBit(Bytes, u32, bool),
@@ -79,7 +79,7 @@ pub(crate) enum CompareAction {
 }
 
 #[derive(Debug)]
-pub(crate) enum DeleteCondition {
+pub(crate) enum StringCondition {
     Value { expected: Bytes, equal: bool },
     Digest { expected: Bytes, equal: bool },
 }
@@ -110,6 +110,7 @@ pub(crate) enum Existence {
 #[derive(Debug, Default)]
 pub(crate) struct SetOptions {
     pub(crate) existence: Existence,
+    pub(crate) comparison: Option<StringCondition>,
     pub(crate) get: bool,
     pub(crate) keep_ttl: bool,
     pub(crate) expiry: Option<Expiration>,
@@ -256,12 +257,30 @@ fn parse_set(args: Vec<Bytes>) -> Result<Command, Reply> {
 fn parse_set_options(args: &[Bytes], allow_get: bool) -> Result<SetOptions, Reply> {
     let mut options = SetOptions::default();
     let mut expiration = None;
+    let mut comparison_flag: Option<&Bytes> = None;
     let mut flags = args.iter();
     while let Some(flag) = flags.next() {
-        if flag.eq_ignore_ascii_case(b"NX") && options.existence != Existence::Present {
+        if flag.eq_ignore_ascii_case(b"NX")
+            && options.existence != Existence::Present
+            && options.comparison.is_none()
+        {
             options.existence = Existence::Missing;
-        } else if flag.eq_ignore_ascii_case(b"XX") && options.existence != Existence::Missing {
+        } else if flag.eq_ignore_ascii_case(b"XX")
+            && options.existence != Existence::Missing
+            && options.comparison.is_none()
+        {
             options.existence = Existence::Present;
+        } else if allow_get && let Some((digest, equal)) = comparison_kind(flag) {
+            if options.existence != Existence::Any
+                || comparison_flag.is_some_and(|previous| !flag.eq_ignore_ascii_case(previous))
+            {
+                return Err(syntax());
+            }
+            let expected = flags
+                .next()
+                .ok_or_else(|| Reply::error("ERR no more item to parse"))?;
+            options.comparison = Some(comparison(expected, digest, equal)?);
+            comparison_flag = Some(flag);
         } else if allow_get && flag.eq_ignore_ascii_case(b"GET") {
             options.get = true;
         } else if flag.eq_ignore_ascii_case(b"KEEPTTL") && expiration.is_none() {
@@ -411,30 +430,38 @@ fn parse_cas(args: Vec<Bytes>) -> Result<Command, Reply> {
 fn parse_delex(args: Vec<Bytes>) -> Result<Command, Reply> {
     let condition = match &args[1..] {
         [] => None,
-        [flag, value]
-            if flag.eq_ignore_ascii_case(b"IFEQ") || flag.eq_ignore_ascii_case(b"IFNE") =>
-        {
-            Some(DeleteCondition::Value {
-                expected: value.clone(),
-                equal: flag.eq_ignore_ascii_case(b"IFEQ"),
-            })
-        }
-        [flag, value]
-            if flag.eq_ignore_ascii_case(b"IFDEQ") || flag.eq_ignore_ascii_case(b"IFDNE") =>
-        {
-            if value.len() != 16 {
-                return Err(Reply::error(
-                    "ERR ERR digest must be exactly 16 hexadecimal characters",
-                ));
-            }
-            Some(DeleteCondition::Digest {
-                expected: value.clone(),
-                equal: flag.eq_ignore_ascii_case(b"IFDEQ"),
-            })
+        [flag, value] => {
+            let (digest, equal) = comparison_kind(flag).ok_or_else(syntax)?;
+            Some(comparison(value, digest, equal)?)
         }
         _ => return Err(syntax()),
     };
     data(Delex(args[0].clone(), condition))
+}
+
+fn comparison_kind(flag: &[u8]) -> Option<(bool, bool)> {
+    [
+        (b"IFEQ".as_slice(), false, true),
+        (b"IFNE", false, false),
+        (b"IFDEQ", true, true),
+        (b"IFDNE", true, false),
+    ]
+    .into_iter()
+    .find_map(|(name, digest, equal)| flag.eq_ignore_ascii_case(name).then_some((digest, equal)))
+}
+
+fn comparison(expected: &Bytes, digest: bool, equal: bool) -> Result<StringCondition, Reply> {
+    let expected = expected.clone();
+    if digest {
+        if expected.len() != 16 {
+            return Err(Reply::error(
+                "ERR ERR digest must be exactly 16 hexadecimal characters",
+            ));
+        }
+        Ok(StringCondition::Digest { expected, equal })
+    } else {
+        Ok(StringCondition::Value { expected, equal })
+    }
 }
 
 pub(crate) fn float(bytes: &[u8]) -> Result<f64, Reply> {

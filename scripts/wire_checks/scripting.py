@@ -179,6 +179,9 @@ def limits_and_namespaces():
         with Client(address) as c, Client(address) as tenant:
             expect(c, ("AUTH", "operator", "lane-lua-operator"), OK)
             expect(c, ("NAMESPACE", "ADD", "lua-tenant", "lane-lua-tenant"), OK)
+            for protocol in (2, 3):
+                helper_transcript(address, "kvslate", protocol, auth=("operator", "lane-lua-operator"))
+                helper_transcript(address, "kvslate", protocol, auth=("lane-lua-tenant",))
             expect(tenant, ("AUTH", "lane-lua-tenant"), OK)
             expect(c, ("EVAL", BODY, 1, KEY, "main"), bulk(b"main"))
             error(tenant, ("EVALSHA", sha(BODY), 1, KEY, "blocked"), b"NOSCRIPT")
@@ -187,6 +190,14 @@ def limits_and_namespaces():
             expect(tenant, ("GET", KEY), bulk(b"scoped"))
             expect(tenant, ("SCRIPT", "FLUSH", "ASYNC"), OK)
             expect(c, ("SCRIPT", "EXISTS", sha(BODY)), array(integer(1)))
+            expect(c, ("NAMESPACE", "ADD", "other-tenant", "other-token"), OK)
+            expect(tenant, ("SCRIPT", "LOAD", BODY), bulk(sha(BODY)))
+            with Client(address) as other:
+                expect(other, ("AUTH", "other-token"), OK)
+                for n in range(128):
+                    source = f"return {n}"
+                    expect(other, ("SCRIPT", "LOAD", source), bulk(sha(source)))
+            expect(tenant, ("SCRIPT", "EXISTS", sha(BODY)), array(integer(1)))
             expect(c, ("SELECT", 2), OK)
             expect(c, ("EVALSHA", sha(BODY), 1, KEY, "db2"), bulk(b"db2"))
             expect(c, ("SELECT", 0), OK)
@@ -256,15 +267,66 @@ def recovery():
             expect(c, ("GET", "once"), bulk(b"1"))
 
 
+def helper_transcript(address, server, protocol, *, auth=()):
+    with Client(address) as c:
+        if auth:
+            expect(c, ("AUTH", *auth), OK)
+        c.command("HELLO", protocol)
+        cases = [
+            ("local d=cjson.decode('{\"keya\":\"a\",\"keyb\":\"b\"}'); return {d.keya,d.keyb}",
+             array(bulk(b"a"), bulk(b"b"))),
+            ("return table.concat(cjson.decode('[0.0,-5e3,-1,0.3e-3,1023.2,0e10]'),' ')",
+             bulk(b"0 -5000 -1 0.0003 1023.2 0")),
+            ("return {cjson.encode({1,cjson.null,true,'a'}),cjson.encode(1/3)}",
+             array(bulk(b'[1,null,true,"a"]'), bulk(b"0.33333333333333"))),
+            ("return cmsgpack.pack(0.1,-1099511627776,0.5)",
+             bulk(bytes.fromhex("cb3fb999999999999ad3ffffff0000000000ca3f000000"))),
+            ("local b=cmsgpack.pack('a\\000',nil,3); local n,v=cmsgpack.unpack_one(b); "
+             "return {n,v, select('#', cmsgpack.unpack(b))}", array(integer(3), bulk(b"a\0"), integer(3))),
+            ("local a={y=5}; a.x=a; local b=cmsgpack.unpack(cmsgpack.pack(a)); return b.x.x.y", integer(5)),
+            ("return {bit.tobit(4294967295),bit.band(7,3),bit.bor(8,1),bit.bxor(1,3),"
+             "bit.arshift(-2,1),bit.rshift(-2,1),bit.rol(1,31),bit.tohex(-1,-8)}",
+             array(*(integer(n) for n in (-1,3,9,2,-1,2147483647,-2147483648)), bulk(b"FFFFFFFF"))),
+            ("redis.log(redis.LOG_DEBUG,'d'); redis.log(redis.LOG_VERBOSE,'v'); "
+             "redis.log(redis.LOG_NOTICE,'n'); redis.log(redis.LOG_WARNING,'w'); return redis.LOG_WARNING", integer(3)),
+        ]
+        for body, reply in cases:
+            expect(c, ("EVAL", body, 0), reply)
+        pipeline(c, *((('EVAL', body, 0), reply) for body, reply in cases))
+        expect(c, ('MULTI',), OK)
+        for body, _ in cases:
+            expect(c, ('EVAL', body, 0), QUEUED)
+        expect(c, ('EXEC',), array(*(reply for _, reply in cases)))
+        body = "#!lua name=helpercheck\nredis.register_function('helpercheck', function() " + (
+            "return cjson.encode({bit.bxor(2,3),cmsgpack.unpack(cmsgpack.pack(5))}) end)")
+        expect(c, ('FUNCTION', 'LOAD', 'REPLACE', body), (b'+', b'') if server == 'kvrocks' else bulk(b'helpercheck'))
+        expect(c, ('FCALL', 'helpercheck', 0), bulk(b'[1,5]'))
+        if server == 'kvslate':
+            for body in [
+                "return cjson.decode(string.rep('[',40)..string.rep(']',40))",
+                "local a={}; a[1]=a; return cjson.encode(a)",
+                "return cmsgpack.unpack(string.char(223,255,255,255,255))",
+                "return cmsgpack.unpack(string.char(145):rep(40)..string.char(0))",
+                "return cjson.encode(string.rep('a',262145))",
+                "return cmsgpack.pack(string.rep('a',262145))",
+                "local v=string.rep('a',65536); for i=1,1000 do pcall(cjson.encode,v) end return 1",
+                "return redis.log(redis.LOG_NOTICE, string.rep('a',8192))",
+            ]:
+                assert c.command('EVAL', body, 0)[0] == b'-', body
+                expect(c, ('PING',), (b'+', b'PONG'))
+
+
 def eval_checks():
     for server in ("redis", "kvrocks"):
         with reference(server) as address:
             for protocol in (2, 3):
                 transcript(address, server, protocol)
+                helper_transcript(address, server, protocol)
         print(f"scripting: {server} EVAL and SCRIPT typed RESP2/3 passed")
     with tempfile.TemporaryDirectory() as data, daemon(data) as (_, address):
         for protocol in (2, 3):
             transcript(address, "kvslate", protocol)
+            helper_transcript(address, "kvslate", protocol)
     limits_and_namespaces()
     recovery()
     print("scripting: Kvslate EVAL and SCRIPT, limits, isolation, durability and SIGKILL passed")

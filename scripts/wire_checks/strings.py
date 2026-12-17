@@ -49,6 +49,7 @@ def p1_cases(address, server, protocol):
     missing, hash_key, watch = (key + suffix for suffix in ("-missing", "-hash", "-watch"))
     with Client(address) as client, Client(address) as other:
         assert client.command("HELLO", protocol)[0] == (b"%" if protocol == 3 else b"*")
+        conditional_set_cases(client, server, protocol)
         for args, reply in [
             (("STRLEN", missing), (b":", 0)),
             (("GETDEL", missing), null),
@@ -334,6 +335,69 @@ def atomic_string_cases(address, server, protocol):
             expect(client, ("INCRBYFLOAT", missing, "1e308"),
                    (b"-", b"ERR Invalid argument: increment would produce NaN or Infinity"))
             expect(client, ("GET", missing), (b"$", b"1e+308"))
+
+
+def conditional_set_cases(client, server, protocol):
+    key = f"conditional-set-{protocol}"
+    null = (b"_" if protocol == 3 else b"$", None)
+    syntax = (b"-", b"ERR syntax error")
+    options = {"IFEQ": ("hello", True), "IFNE": ("hello", False),
+               "IFDEQ": ("9555E8555C62DCFD", True), "IFDNE": ("9555e8555c62dcfd", False)}
+    if server == "redis":
+        for flag, (operand, _) in options.items():
+            expect(client, ("SET", key, "new", flag, operand), syntax)
+        return
+    for flag, (operand, equal) in options.items():
+        assert client.command("DEL", key)[0] == b":"
+        expect(client, ("SET", key, "new", flag, operand), null if equal else OK)
+        expect(client, ("SET", key, "hello", "PX", 30000), OK)
+        expires = client.command("PEXPIRETIME", key)
+        pipeline(client, [("SET", key, "new", "GET", flag, operand, "KEEPTTL"), ("GET", key)],
+                 [(b"$", b"hello"), (b"$", b"new" if equal else b"hello")])
+        expect(client, ("PEXPIRETIME", key), expires)
+        for conflict in [("NX",), ("XX",), ("IFNE" if flag == "IFEQ" else "IFEQ", "hello")]:
+            expect(client, ("SET", key, "new", flag, operand, *conflict), syntax)
+        expect(client, ("SET", key, "new", flag), (b"-", b"ERR no more item to parse"))
+    expect(client, ("SET", key, "new", "IFEQ", "never", "ifeq", "hello", "GET"), (b"$", b"hello"))
+    expect(client, ("GET", key), (b"$", b"new"))
+    for value, digest in [(b"", b"2d06800538d394c2"), (b"\0\xff", b"a99b043a346c8bf3"),
+                          (b"a" * 240, b"993c46d96a01b5c6"), (b"a" * 241, b"f6cfef5c5aca1930"),
+                          (b"a" * 1024, b"4a5d6b09a9587a1c")]:
+        expect(client, ("SET", key, value), OK)
+        if server == "kvrocks":
+            expect(client, ("DIGEST", key), (b"$", digest))
+        expect(client, ("SET", key, "new", "IFDEQ", digest.upper()), OK)
+    expect(client, ("SET", key, "new", "IFDEQ", "0" * 15),
+           (b"-", b"ERR ERR digest must be exactly 16 hexadecimal characters"))
+    expect(client, ("SET", key, "new", "IFDNE", "x" * 16), OK)
+    absolute = 2000000000000
+    transaction(client, key, [("SET", key, "hello"), ("SET", key, "world", "IFEQ", "hello", "PXAT", absolute),
+                              ("GET", key), ("PEXPIRETIME", key)],
+                (b"*", [OK, OK, (b"$", b"world"), (b":", absolute)]))
+    expect(client, ("EVAL", "return redis.call('SET',KEYS[1],'script','IFNE','missing','GET','EX',30)", 1, key),
+           (b"$", b"world"))
+    pttl = client.command("PTTL", key)
+    assert pttl[0] == b":" and 29000 <= pttl[1] <= 30000, pttl
+    expect(client, ("HSET", key + "-hash", "a", "b"), (b":", 1))
+    for flag, (operand, _) in options.items():
+        response = client.command("SET", key + "-hash", "new", flag, operand)
+        assert response[0] == b"-" and b"WRONGTYPE" in response[1], response
+
+
+def conditional_set_roles():
+    with tempfile.TemporaryDirectory() as data, daemon(data, KVSLATE_PASSWORD="set-default",
+            KVSLATE_OPERATOR_PASSWORD="set-operator") as (_, address):
+        with Client(address) as operator, Client(address) as tenant:
+            expect(operator, ("AUTH", "operator", "set-operator"), OK)
+            expect(operator, ("NAMESPACE", "ADD", "conditional-set", "set-tenant"), OK)
+            expect(tenant, ("AUTH", "set-tenant"), OK)
+            for protocol in (2, 3):
+                for client in (operator, tenant):
+                    client.command("HELLO", protocol)
+                    conditional_set_cases(client, "kvslate", protocol)
+                key = f"conditional-set-{protocol}"
+                expect(tenant, ("SET", key, "tenant", "IFEQ", "script"), OK)
+                expect(operator, ("GET", key), (b"$", b"script"))
 
 
 def delex_digests(client, key):
@@ -653,6 +717,7 @@ def strings():
         ("INCR", "counter"),
     ])
     parity_cases("P1", p1_cases)
+    conditional_set_roles()
     p1_reopen()
     parity_cases("P2 binary editing", binary_string_cases)
     binary_string_reopen()

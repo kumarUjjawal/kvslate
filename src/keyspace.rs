@@ -731,6 +731,11 @@ impl ValueSnapshot {
                 generation, count, ..
             }
             | Value::Set { generation, count } => (*generation, *count),
+            Value::SortedInt { generation, count } => (*generation, *count),
+            Value::Bloom {
+                generation,
+                metadata,
+            } if destination.is_some() => (*generation, u64::from(metadata.layers)),
             Value::List {
                 generation,
                 left,
@@ -832,6 +837,11 @@ impl ValueSnapshot {
                 deadlines,
             },
             Value::Set { count, .. } => Value::Set { generation, count },
+            Value::SortedInt { count, .. } => Value::SortedInt { generation, count },
+            Value::Bloom { metadata, .. } => Value::Bloom {
+                generation,
+                metadata,
+            },
             Value::List { left, right, .. } => Value::List {
                 generation,
                 left,
@@ -1025,6 +1035,14 @@ pub(crate) mod portable {
                         write_string(&mut out, member);
                         out.extend_from_slice(&decode_score(&raw)?.to_le_bytes());
                     }
+                }
+            }
+            Value::SortedInt { .. } => {
+                out.push(2); // RDB set with decimal string members.
+                write_length(&mut out, rows.len());
+                for (field, value) in rows {
+                    let id = crate::sortedint::decode_member(&field, &value)?;
+                    write_string(&mut out, id.to_string().as_bytes());
                 }
             }
             Value::Json(document) => json::encode(&mut out, &document),

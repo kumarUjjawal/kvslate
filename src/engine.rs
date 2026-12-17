@@ -54,6 +54,7 @@ pub(crate) enum Job {
     Script(crate::command::scripting::Request),
     Subscription(i64, crate::command::pubsub::Subscription),
     AuthenticateNamespace(Bytes, oneshot::Sender<Option<Access>>),
+    ValidateAccess,
     Wait {
         client: i64,
         command: Blocking,
@@ -770,6 +771,7 @@ async fn run(
                     let _ = send.send(identity);
                     Reply::Simple("OK").into()
                 }
+                Job::ValidateAccess => Reply::Simple("OK").into(),
                 Job::Data(command) => {
                     keyspace::evaluate(&txn, scope, command, now, &mut WorkBudget::default())
                         .await?

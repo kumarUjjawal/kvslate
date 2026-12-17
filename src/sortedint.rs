@@ -117,6 +117,15 @@ async fn exists(txn: &Txn, key: &[u8], generation: u64, id: u64) -> Result<bool,
     }
 }
 
+pub(crate) fn decode_member(field: &[u8], value: &[u8]) -> Result<u64, StorageError> {
+    if !value.is_empty() {
+        return Err(StorageError::Format);
+    }
+    Ok(u64::from_be_bytes(
+        field.try_into().map_err(|_| StorageError::Format)?,
+    ))
+}
+
 async fn read_range(
     txn: &Txn,
     key: &[u8],
@@ -141,15 +150,7 @@ async fn read_range(
             return Ok(Reply::error(WORK_LIMIT));
         }
         visited += 1;
-        if !value.is_empty() {
-            return Err(StorageError::Format);
-        }
-        let id = u64::from_be_bytes(
-            field
-                .as_ref()
-                .try_into()
-                .map_err(|_| StorageError::Format)?,
-        );
+        let id = decode_member(&field, &value)?;
         if visited as u64 <= range.offset {
             continue;
         }

@@ -164,11 +164,13 @@ impl Connections {
         }
     }
 
-    fn list(&self, id: Option<i64>, normal: bool, ids: &[i64]) -> Reply {
+    fn list(&self, caller: User, id: Option<i64>, normal: bool, ids: &[i64]) -> Reply {
         let mut result = String::new();
         if normal {
             for (&entry_id, client) in self.clients.lock().unwrap().iter() {
-                if id.is_none_or(|id| id == entry_id) && (ids.is_empty() || ids.contains(&entry_id))
+                if (caller == User::Operator || client.properties.user == Some(caller))
+                    && id.is_none_or(|id| id == entry_id)
+                    && (ids.is_empty() || ids.contains(&entry_id))
                 {
                     client.line(&mut result, entry_id);
                 }
@@ -382,6 +384,7 @@ impl Session {
         }
         let reply = match request {
             Err(reply) => reply,
+            Ok(Role) if matches!(self.user, Some(User::Namespace(_))) => operator_required(),
             Ok(Role) => replication.role().await,
             Ok(Wait {
                 replicas,
@@ -480,6 +483,7 @@ impl Session {
         if self.user != Some(user) {
             self.pubsub.clear(self.id);
             self.watched.clear();
+            self.write_position = None;
             self.selected_db = 0;
         }
         self.user = Some(user);
@@ -839,9 +843,12 @@ impl Session {
                                     .iter()
                                     .all(|s| s.eq_ignore_ascii_case(b"replication")) =>
                         {
-                            Queued::Immediate(Reply::Text(
-                                command::replication::STANDALONE_INFO.into(),
-                            ))
+                            let info = if access.revision.is_some() {
+                                ""
+                            } else {
+                                command::replication::STANDALONE_INFO
+                            };
+                            Queued::Immediate(Reply::Text(info.into()))
                         }
                         Connection(Admin(crate::admin::Command::BgSave)) => Queued::BgSave,
                         Connection(Admin(crate::admin::Command::LastSave)) => Queued::LastSave,
@@ -874,8 +881,12 @@ impl Session {
                 }
                 None => match cmd {
                     Connection(Diagnostic(command)) => {
-                        self.diagnostics()
-                            .reply(command, self.traffic(), self.is_operator())
+                        if access.revision.is_some() {
+                            operator_required()
+                        } else {
+                            self.diagnostics()
+                                .reply(command, self.traffic(), self.is_operator())
+                        }
                     }
                     Connection(Monitor) => self.monitor(),
                     Connection(Config(command)) => {
@@ -897,22 +908,23 @@ impl Session {
                     Connection(Admin(command)) => engine.execute(Job::Admin(command), size).await?,
                     Connection(Info(sections)) => {
                         let enabled_info;
-                        let replication =
-                            if !crate::telemetry::info_includes(&sections, b"replication") {
-                                None
-                            } else if let Some(replication) = &engine.replication {
-                                enabled_info = replication.info().await;
-                                Some(enabled_info.as_str())
-                            } else {
-                                standalone.then_some(command::replication::STANDALONE_INFO)
-                            };
+                        let replication = if access.revision.is_some()
+                            || !crate::telemetry::info_includes(&sections, b"replication")
+                        {
+                            None
+                        } else if let Some(replication) = &engine.replication {
+                            enabled_info = replication.info().await;
+                            Some(enabled_info.as_str())
+                        } else {
+                            standalone.then_some(command::replication::STANDALONE_INFO)
+                        };
                         self.traffic().info(
                             &sections,
-                            ClientCounts {
+                            (access.revision.is_none()).then(|| ClientCounts {
                                 connected: self.connections.clients.lock().unwrap().len(),
                                 monitors: self.diagnostics().monitor_count(),
                                 pubsub_slow_disconnects: self.pubsub.slow_disconnects.load(Relaxed),
-                            },
+                            }),
                             replication,
                             engine.cluster.is_some(),
                             engine.admin.persistence(),
@@ -926,6 +938,16 @@ impl Session {
                             engine.execute(Job::Unblock(client, as_error), size).await?
                         } else {
                             operator_required()
+                        }
+                    }
+                    Connection(Client(command @ ClientCommand::List { .. }))
+                        if access.revision.is_some() =>
+                    {
+                        let reply = engine.execute_in(Job::ValidateAccess, size, access).await?;
+                        if reply == Reply::Simple("OK") {
+                            self.client(command)
+                        } else {
+                            reply
                         }
                     }
                     Connection(Client(command)) => self.client(command),
@@ -1335,8 +1357,12 @@ impl Session {
                 }
                 Reply::Simple("OK")
             }
-            Info => self.connections.list(Some(self.id), true, &[]),
-            List { normal, ids } => self.connections.list(None, normal, &ids),
+            Info => self
+                .connections
+                .list(self.user.unwrap(), Some(self.id), true, &[]),
+            List { normal, ids } => self
+                .connections
+                .list(self.user.unwrap(), None, normal, &ids),
             Kill(filter) => {
                 if filter.user.as_ref().is_some_and(|user| {
                     user.as_ref() != b"default"

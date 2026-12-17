@@ -2,12 +2,14 @@
 
 import argparse
 from contextlib import ExitStack, suppress
+import ctypes
 import json
 import os
 from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -297,6 +299,18 @@ def detector(case):
             return {"acked": len(load.acks), "generation": 1}
 
 
+def exchange_paths(first, second):
+    libc = ctypes.CDLL(None, use_errno=True)
+    first, second = os.fsencode(first), os.fsencode(second)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(first, second, 2)  # RENAME_SWAP
+    else:
+        result = libc.renameat2(-100, first, -100, second, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), first)
+
+
 def storage_loss():
     with ExitStack() as stack:
         dep = Deployment(stack)
@@ -306,10 +320,11 @@ def storage_loss():
         wal = dep.store / "primary" / "wal"
         assert wal.is_dir(), list(wal.parent.iterdir())
         saved = wal.with_name("wal-isolated")
+        saved.touch(exist_ok=False)
         with dep.client() as prior, dep.client(dep.addresses[0]) as isolated, Workload(dep) as load:
             raised = int(time.time() * 1000)
-            wal.rename(saved)
-            wal.touch()
+            # The local object store creates missing parent directories on writes.
+            exchange_paths(wal, saved)
             try:
                 isolated.sock.settimeout(.2)
                 try:
@@ -323,8 +338,7 @@ def storage_loss():
                     assert time.monotonic() < deadline, "writer storage loss escaped detection"
                     time.sleep(.005)
             finally:
-                wal.unlink()
-                saved.rename(wal)
+                exchange_paths(wal, saved)
             complete = dep.completed(1)
             new = dep.pid()
             assert_closed(prior)
@@ -422,6 +436,8 @@ def main():
             cases[f"restart-{step}"] = lambda step=step: cold("kill", cut=step)
         for step in ("seal_source", "await_proof", "promote"):
             cases[f"promotion-{step}"] = lambda step=step: warm_case(cut=step)
+    else:
+        cases["storage-loss"] = storage_loss
     if args.case:
         cases = {args.case: cases[args.case]}
     for name, run in cases.items():

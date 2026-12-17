@@ -77,6 +77,7 @@ def bootstrap():
     time_and_reset()
     command_queries()
     client_controls()
+    client_namespaces()
     info_sections()
     diagnostics()
     configuration()
@@ -352,6 +353,99 @@ def command_queries():
     with tempfile.TemporaryDirectory() as data, daemon(data) as (_, address):
         cases(address, "kvslate")
     print("connection: all four COMMAND forms checked against both pins")
+
+
+def client_namespaces():
+    ok = (b"+", b"OK")
+    denied = (b"-", b"NOPERM Kvslate operator capability required")
+    password = "client-test-default"
+    operator_password = "client-test-operator"
+
+    def text(reply, protocol):
+        tag, body = reply
+        assert tag == (b"=" if protocol == 3 else b"$"), reply
+        return body.removeprefix(b"txt:") if protocol == 3 else body
+
+    def fields(reply, protocol):
+        return [dict(field.split(b"=", 1) for field in row.split())
+                for row in text(reply, protocol).splitlines()]
+
+    def cases(address, protocol, local=None):
+        with ExitStack() as stack:
+            operator, default, tenant, peer, other = [stack.enter_context(Client(address)) for _ in range(5)]
+            def authenticate(client, label):
+                token = {"operator": operator_password, "default": password}.get(label, label + "-token")
+                args = ("operator", token) if local and label == "operator" else (token,)
+                assert client.command("AUTH", *args) == ok
+
+            if not local:
+                assert operator.command("CONFIG", "SET", "requirepass", password) == ok
+            authenticate(operator, "operator" if local else "default")
+            for name in ("blue", "red"):
+                assert operator.command("NAMESPACE", "ADD", name, name + "-token") == ok
+            for c, label, name in [(default, "default", "default"), (tenant, "blue", "tenant"),
+                                   (peer, "blue", "peer"), (other, "red", "other")]:
+                authenticate(c, label)
+                assert c.command("HELLO", protocol)[0] == (b"*" if protocol == 2 else b"%")
+                assert c.command("CLIENT", "SETNAME", name) == ok
+            operator.command("HELLO", protocol)
+            assert operator.command("CLIENT", "SETNAME", "operator") == ok
+
+            def names(c, *args):
+                return {row[b"name"] for row in fields(c.command("CLIENT", "LIST", *args), protocol)}
+
+            assert names(operator) >= {b"operator", b"default", b"tenant", b"peer", b"other"}
+            assert names(tenant) == {b"tenant", b"peer"}
+            assert names(default) == ({b"default"} if local else names(operator))
+            [own] = fields(tenant.command("CLIENT", "INFO"), protocol)
+            [foreign] = fields(other.command("CLIENT", "INFO"), protocol)
+            assert own[b"name"] == b"tenant"
+            if not local:
+                assert tenant.command("CLIENT", "KILL", "ID", foreign[b"id"]) == (b":", 0)
+                return
+            assert names(tenant, "ID", own[b"id"], foreign[b"id"]) == {b"tenant"}
+            assert names(tenant, "TYPE", "normal") == {b"tenant", b"peer"}
+            assert names(tenant, "TYPE", "replica") == set()
+            assert tenant.command("CLIENT", "KILL", "ID", foreign[b"id"]) == denied
+            assert tenant.command("CLIENT", "NO-EVICT", "ON")[0] == b"-"
+
+            info = text(tenant.command("INFO", "ALL"), protocol)
+            assert b"# Server" in info and b"connected_clients:" not in info and b"total_commands" not in info
+            assert b"rdb_last_save_time:" not in info and b"# Replication" not in info
+            assert b"connected_clients:" in text(operator.command("INFO", "ALL"), protocol)
+            for command in [("STATS",), ("SLOWLOG", "LEN"), ("SLOWLOG", "GET"), ("LATENCY", "HISTOGRAM"),
+                            ("LATENCY", "LATEST"), ("LATENCY", "HISTORY", "command"), ("MONITOR",)]:
+                assert tenant.command(*command) == denied, command
+
+            peer.sock.sendall(frame("AUTH", "red-token") + frame("CLIENT", "INFO"))
+            assert peer.reply() == ok and fields(peer.reply(), protocol)[0][b"name"] == b"peer"
+            assert names(tenant) == {b"tenant"}
+            assert names(other) == {b"other", b"peer"}
+            assert peer.command("HELLO", protocol, "AUTH", "default", "blue-token")[0] != b"-"
+            assert names(tenant) == {b"tenant", b"peer"}
+            assert peer.command("RESET") == (b"+", b"RESET")
+            assert peer.command("CLIENT", "LIST")[1].startswith(b"NOAUTH")
+            assert names(tenant) == {b"tenant"}
+            assert tenant.command("MULTI") == ok
+            assert tenant.command("CLIENT", "LIST")[0] == b"-"
+            assert tenant.command("EXEC")[1].startswith(b"EXECABORT")
+            assert tenant.command("EVAL", "return redis.call('CLIENT','LIST')", 0)[0] == b"-"
+            assert operator.command("NAMESPACE", "SET", "blue", "blue-new-token") == ok
+            assert tenant.command("CLIENT", "LIST")[1].startswith(b"NOAUTH")
+            assert tenant.command("AUTH", "blue-new-token") == ok
+            assert names(tenant) == {b"tenant"}
+
+    for protocol in (2, 3):
+        with reference("kvrocks") as address:
+            cases(address, protocol)
+        with reference("redis") as address, Client(address) as first, Client(address) as second:
+            first.command("HELLO", protocol)
+            assert second.command("CLIENT", "SETNAME", "redis-peer") == ok
+            assert any(row[b"name"] == b"redis-peer" for row in fields(first.command("CLIENT", "LIST"), protocol))
+        with tempfile.TemporaryDirectory() as data, daemon(data, KVSLATE_PASSWORD=password,
+                KVSLATE_OPERATOR_PASSWORD=operator_password) as (_, address):
+            cases(address, protocol, local=True)
+    print("connection: CLIENT namespace isolation and diagnostics passed")
 
 
 def client_controls():

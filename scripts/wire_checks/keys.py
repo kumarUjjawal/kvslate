@@ -240,29 +240,41 @@ VALUE_CASES = [
      (b"*", [(b"$", b"m\x00"), (b"$", b"m\xff")])),
 ]
 DEADLINE = 2000000000123
+EXTENDED_VALUE_CASES = VALUE_CASES + [
+    (("BF.MADD", *range(40)), ("BF.MEXISTS", 0, 17, 39), (b"*", [(b":", 1)] * 3)),
+    (("SIADD", 3, 16, 245), ("SICARD",), (b":", 3)),
+]
 
 
 def relocate_transcript(address, implementation):
     rocks = implementation == "kvrocks"
+    value_cases = VALUE_CASES if implementation == "redis" else EXTENDED_VALUE_CASES
     with Client(address) as client, Client(address) as other:
         for protocol in (2, 3):
             assert client.command("HELLO", protocol)[0] == (b"*" if protocol == 2 else b"%")
             missing = (b"_" if protocol == 3 else b"$", None)
-            for index, (create, read, expected) in enumerate(VALUE_CASES):
+            for index, (create, read, expected) in enumerate(value_cases):
                 source = b"relocate\x00" + bytes([protocol, index])
                 copy = b"copy\xff" + bytes([protocol, index])
                 dest = b"dest\xff" + bytes([protocol, index])
 
-                assert client.command(create[0], source, *create[1:])[0] in (b"+", b":")
+                if create[0] == "BF.MADD":
+                    assert client.command("BF.RESERVE", source, 0.001, 4) == OK
+                assert client.command(create[0], source, *create[1:])[0] in (b"+", b":", b"*")
+                if create[0] == "BF.MADD":
+                    assert client.command("BF.INFO", source, "FILTERS")[1] > 1
                 assert client.command("PEXPIREAT", source, DEADLINE) == (b":", 1)
                 client.sock.sendall(
                     frame("COPY", source, copy, "DB", 0)
                     + frame(read[0], copy, *read[1:])
                     + frame("PEXPIRETIME", copy)
                 )
-                assert [client.reply() for _ in range(3)] == [(b":", 1), expected, (b":", DEADLINE)]
+                results = [client.reply() for _ in range(3)]
+                assert results == [(b":", 1), expected, (b":", DEADLINE)], (create[0], results)
                 assert client.command("COPY", source, copy) == (b":", 0)
                 assert client.command("RENAMENX", source, copy) == (b":", 0)
+                assert client.command("RENAMENX", copy, dest) == (b":", 1)
+                assert client.command("RENAMENX", dest, copy) == (b":", 1)
                 assert client.command("RENAME", source, source) == OK
                 assert client.command("RENAMENX", source, source) == (b":", 0)
                 assert client.command("COPY", source, source) == (
@@ -271,6 +283,10 @@ def relocate_transcript(address, implementation):
                 assert client.command("COPY", source, source, "REPLACE") == (
                     (b":", 1) if rocks else (b"-", b"ERR source and destination objects are the same")
                 )
+                assert client.command("SET", dest, "previous-type") == OK
+                assert client.command("COPY", source, dest) == (b":", 0)
+                assert client.command("COPY", source, dest, "REPLACE") == (b":", 1)
+                assert client.command(read[0], dest, *read[1:]) == expected
                 assert client.command("SET", dest, "previous-type") == OK
                 assert client.command("WATCH", copy) == OK
                 assert client.command("MULTI") == OK
@@ -284,6 +300,11 @@ def relocate_transcript(address, implementation):
                 assert client.command("GET", source) == missing
                 assert client.command(read[0], dest, *read[1:]) == expected
                 assert client.command("PEXPIRETIME", copy) == (b":", DEADLINE)
+                if create[0] in ("BF.MADD", "SIADD"):
+                    script = "return redis.call('RENAME',KEYS[1],KEYS[2])"
+                    assert client.command("EVAL", script, 2, dest, source) == ((b"$", b"OK") if rocks else OK)
+                    assert client.command(read[0], source, *read[1:]) == expected
+                    assert client.command("RENAME", source, dest) == OK
                 assert client.command("COPY", source, dest) == (
                     (b"-", b"ERR no such key") if rocks else (b":", 0)
                 )
@@ -326,10 +347,22 @@ def relocation_check():
                 assert client.command("EXEC") == (
                     b"*", [error, error, error, (b":", 4088), (b"$", b"preserve\xff"), (b":", 0)]
                 )
+                for start in range(0, 4088, 512):
+                    values = range(start, min(start + 512, 4088))
+                    assert client.command("SIADD", "large-si", *values) == (b":", len(values))
+                assert client.command("RENAME", "large-si", "previous") == error
+                assert client.command("SICARD", "large-si") == (b":", 4088)
+                assert client.command("GET", "previous") == (b"$", b"preserve\xff")
+
+                assert client.command("BF.ADD", "queued-bloom", "present") == (b":", 1)
+                assert client.command("SIADD", "queued-si", 123) == (b":", 1)
+                assert client.command("MULTI") == OK
+                assert client.command("RENAME", "queued-bloom", "bloom-destination") == QUEUED
+                assert client.command("MOVE", "queued-si", 2) == QUEUED
                 proc.kill()
                 assert proc.wait(timeout=20) == -9
         with daemon(data) as (_, address), Client(address) as client:
-            for index, (_, read, expected) in enumerate(VALUE_CASES):
+            for index, (_, read, expected) in enumerate(EXTENDED_VALUE_CASES):
                 copy = b"copy\xff" + bytes([3, index])
                 assert client.command(read[0], copy, *read[1:]) == expected
                 assert client.command("PEXPIRETIME", copy) == (b":", DEADLINE)
@@ -340,7 +373,13 @@ def relocation_check():
             assert client.command("SCARD", b"large\x00") == (b":", 4088)
             assert client.command("PEXPIRETIME", b"large\x00") == (b":", DEADLINE)
             assert client.command("GET", "previous") == (b"$", b"preserve\xff")
-    print("keyspace relocation across five types, bounds and SIGKILL passed")
+            assert client.command("BF.EXISTS", "queued-bloom", "present") == (b":", 1)
+            assert client.command("EXISTS", "bloom-destination") == (b":", 0)
+            assert client.command("SICARD", "queued-si") == (b":", 1)
+            assert client.command("SICARD", "large-si") == (b":", 4088)
+            assert client.command("SELECT", 2) == OK
+            assert client.command("EXISTS", "queued-si") == (b":", 0)
+    print("keyspace relocation across seven types, bounds and SIGKILL passed")
 
 
 def portable_check():
@@ -639,14 +678,15 @@ def namespace_rollback(baseline):
 
 def numeric_moves(address, implementation):
     rocks = implementation == "kvrocks"
+    value_cases = VALUE_CASES if implementation == "redis" else EXTENDED_VALUE_CASES
     with Client(address) as client, Client(address) as source_watch, Client(address) as target_watch:
         for protocol in (2, 3):
             assert client.command("HELLO", protocol)[0] == (b"*" if protocol == 2 else b"%")
             null = (b"$" if protocol == 2 else b"_", None)
-            for index, (create, read, expected) in enumerate(VALUE_CASES):
+            for index, (create, read, expected) in enumerate(value_cases):
                 key = b"move\x00\xff" + bytes([protocol, index])
                 assert client.command("SELECT", 0) == OK
-                assert client.command(create[0], key, *create[1:])[0] in (b"+", b":")
+                assert client.command(create[0], key, *create[1:])[0] in (b"+", b":", b"*")
                 assert client.command("PEXPIREAT", key, DEADLINE) == (b":", 1)
                 assert client.command("MOVE", key, 0) == (
                     (b":", 1) if rocks else (b"-", b"ERR source and destination objects are the same")
@@ -713,9 +753,9 @@ def token_moves(address, implementation):
         assert tenant.command("AUTH", BLUE_TOKEN) == OK
         for protocol in (2, 3):
             assert admin.command("HELLO", protocol)[0] == (b"*" if protocol == 2 else b"%")
-            for index, (create, read, expected) in enumerate(VALUE_CASES):
+            for index, (create, read, expected) in enumerate(EXTENDED_VALUE_CASES):
                 key = b"movex\x00\xff" + bytes([protocol, index])
-                assert admin.command(create[0], key, *create[1:])[0] in (b"+", b":")
+                assert admin.command(create[0], key, *create[1:])[0] in (b"+", b":", b"*")
                 assert admin.command("PEXPIREAT", key, DEADLINE) == (b":", 1)
                 assert admin.command("MOVEX", key, "invalid") == (b"-", b"ERR Invalid password")
                 assert admin.command("MOVEX", key, DEFAULT_TOKEN) == (b":", 0)
@@ -764,7 +804,7 @@ def move_check():
             assert client.command("PEXPIRETIME", "oversized") == (b":", DEADLINE)
             for db in (1, 2):
                 assert client.command("SELECT", db) == OK
-                for index, (_, read, expected) in enumerate(VALUE_CASES):
+                for index, (_, read, expected) in enumerate(EXTENDED_VALUE_CASES):
                     key = b"move\x00\xff" + bytes([3, index])
                     assert client.command(read[0], key, *read[1:]) == expected
                     assert client.command("PEXPIRETIME", key) == (b":", DEADLINE)
@@ -774,19 +814,6 @@ def move_check():
             with Client(address) as admin, Client(address) as tenant:
                 setup_operator(admin)
                 assert tenant.command("AUTH", BLUE_TOKEN) == OK
-                assert admin.command("SIADD", "sorted-ints", 10) == (b":", 1)
-                assert admin.command("PEXPIREAT", "sorted-ints", DEADLINE) == (b":", 1)
-                assert admin.command("SET", "keep", "unchanged") == OK
-                assert admin.command("WATCH", "sorted-ints", "keep") == OK
-                assert admin.command("MULTI") == OK
-                for args in (("MOVE", "sorted-ints", 2), ("MOVEX", "sorted-ints", BLUE_TOKEN),
-                             ("COPY", "sorted-ints", "keep", "REPLACE"), ("RENAME", "sorted-ints", "keep"),
-                             ("DUMP", "sorted-ints"), ("GET", "keep")):
-                    assert admin.command(*args) == QUEUED
-                error = (b"-", b"ERR Kvslate keyspace operation does not support sortedint values")
-                assert admin.command("EXEC") == (b"*", [error] * 5 + [(b"$", b"unchanged")])
-                assert admin.command("PEXPIRETIME", "sorted-ints") == (b":", DEADLINE)
-                assert tenant.command("EXISTS", "sorted-ints") == (b":", 0)
                 assert admin.command("JSON.SET", "document", "$", b'{"active":true}') == OK
                 assert admin.command("MOVEX", "document", BLUE_TOKEN) == (b":", 1)
                 assert tenant.command("JSON.GET", "document") == (b"$", b'{"active":true}')
@@ -796,9 +823,11 @@ def move_check():
         with daemon(data, **NAMESPACE_SETTINGS) as (_, address), Client(address) as client, Client(address) as tenant:
             setup_operator(client)
             assert tenant.command("AUTH", BLUE_TOKEN) == OK
-            assert client.command("SIEXISTS", "sorted-ints", 10) == (b"*", [(b":", 1)])
-            assert client.command("PEXPIRETIME", "sorted-ints") == (b":", DEADLINE)
-            assert client.command("GET", "keep") == (b"$", b"unchanged")
+            for index, (_, read, expected) in enumerate(EXTENDED_VALUE_CASES):
+                key = b"movex\x00\xff" + bytes([3, index])
+                assert client.command(read[0], key, *read[1:]) == expected
+                assert client.command("PEXPIRETIME", key) == (b":", DEADLINE)
+                assert tenant.command("EXISTS", key) == (b":", 0)
             assert tenant.command("JSON.GET", "document") == (b"$", b'{"active":true}')
             for index, (_, read, expected) in enumerate(VALUE_CASES):
                 key = b"movex\x00\xff" + bytes([3, index])

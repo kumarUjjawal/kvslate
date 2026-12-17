@@ -1,10 +1,11 @@
 mod functions;
+mod helpers;
 mod replies;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -15,12 +16,13 @@ use tokio::sync::mpsc;
 use crate::command::scripting::{Invocation, Nested, Request, Target, nested};
 use crate::keyspace::{self, Access, Effects, Scope, WorkBudget};
 use crate::resp::{MAX_FRAME, Reply};
-use crate::storage::{StorageError, Txn};
+use crate::storage::{NAMESPACE_LIMIT, StorageError, Txn};
 
 use runtime::{MAX_SOURCE, Runtime};
 
 const CACHE_ENTRIES: usize = 128;
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
+const NAMESPACE_CACHE_ENTRIES: usize = 32;
 const MAX_COMMANDS: usize = 32;
 const COMMAND_LIMIT: &str = "Kvslate script command limit exceeded";
 
@@ -30,7 +32,7 @@ const KILLED: u8 = 2;
 
 #[derive(Default)]
 pub(crate) struct Scripting {
-    cache: Mutex<Cache>,
+    cache: Mutex<ScriptCaches>,
     active: Mutex<Option<Running>>,
     #[cfg(test)]
     pause_after_call: Mutex<Option<std::path::PathBuf>>,
@@ -76,6 +78,36 @@ impl Drop for Active<'_> {
 }
 
 #[derive(Default)]
+struct ScriptCaches {
+    default: Cache,
+    named: BTreeMap<u64, (u64, Cache)>,
+}
+
+impl ScriptCaches {
+    fn for_access(&self, access: Access) -> Option<&Cache> {
+        if access.revision.is_none() {
+            return Some(&self.default);
+        }
+        self.named
+            .get(&access.namespace)
+            .filter(|(image, _)| *image == access.image)
+            .map(|(_, cache)| cache)
+    }
+
+    fn lookup(&self, access: Access, sha: &[u8]) -> Option<Bytes> {
+        self.for_access(access)?.lookup(access.namespace, sha)
+    }
+
+    fn flush(&mut self, access: Access) {
+        if access.revision.is_some() {
+            self.named.remove(&access.namespace);
+        } else {
+            self.default.flush(access.namespace);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Cache {
     entries: VecDeque<(u64, String, Bytes)>,
     bytes: usize,
@@ -89,7 +121,7 @@ impl Cache {
             .map(|(_, _, source)| source.clone())
     }
 
-    fn insert(&mut self, tenant: u64, sha: String, source: Bytes) {
+    fn insert(&mut self, tenant: u64, sha: String, source: Bytes, entries: usize, bytes: usize) {
         if let Some(index) = self
             .entries
             .iter()
@@ -97,7 +129,7 @@ impl Cache {
         {
             self.bytes -= self.entries.remove(index).unwrap().2.len();
         }
-        while self.entries.len() == CACHE_ENTRIES || self.bytes + source.len() > CACHE_BYTES {
+        while self.entries.len() == entries || self.bytes + source.len() > bytes {
             self.bytes -= self.entries.pop_front().unwrap().2.len();
         }
         self.bytes += source.len();
@@ -246,6 +278,48 @@ impl Evaluator<'_> {
 }
 
 impl Scripting {
+    async fn remember(
+        &self,
+        txn: &Txn,
+        access: Access,
+        sha: String,
+        source: Bytes,
+    ) -> Result<(), StorageError> {
+        let tenant = access.namespace;
+        if access.revision.is_none() {
+            self.cache.lock().unwrap().default.insert(
+                tenant,
+                sha,
+                source,
+                CACHE_ENTRIES,
+                CACHE_BYTES,
+            );
+            return Ok(());
+        }
+        let prune = {
+            let cache = self.cache.lock().unwrap();
+            cache.named.len() >= NAMESPACE_LIMIT && !cache.named.contains_key(&tenant)
+        };
+        let live = if prune {
+            Some(txn.namespaces().await?)
+        } else {
+            None
+        };
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(live) = live {
+            cache.named.retain(|id, (image, _)| {
+                *image == access.image && live.iter().any(|record| record.id == *id)
+            });
+        }
+        let (image, current) = cache.named.entry(tenant).or_default();
+        if *image != access.image {
+            *current = Cache::default();
+            *image = access.image;
+        }
+        current.insert(tenant, sha, source, NAMESPACE_CACHE_ENTRIES, MAX_SOURCE);
+        Ok(())
+    }
+
     pub(crate) fn kill(&self, access: Access, function: bool) -> Reply {
         let active = self.active.lock().unwrap();
         let Some(running) = active.as_ref() else {
@@ -286,16 +360,15 @@ impl Scripting {
                 Ok((body, _)) => {
                     match Runtime::new(Arc::default())
                         .and_then(|vm| vm.compile("@user_script", body))
+                        .map(|_| ())
+                        .map_err(|err| compile_error(&err))
                     {
-                        Ok(_) => {
+                        Ok(()) => {
                             let sha = digest(&source);
-                            self.cache
-                                .lock()
-                                .unwrap()
-                                .insert(tenant, sha.clone(), source);
+                            self.remember(txn, access, sha.clone(), source).await?;
                             Reply::bulk(sha)
                         }
-                        Err(err) => compile_error(&err),
+                        Err(reply) => reply,
                     }
                 }
                 Err(reply) => reply,
@@ -305,12 +378,12 @@ impl Scripting {
                 Reply::Array(
                     digests
                         .iter()
-                        .map(|sha| Reply::Integer(i64::from(cache.lookup(tenant, sha).is_some())))
+                        .map(|sha| Reply::Integer(i64::from(cache.lookup(access, sha).is_some())))
                         .collect(),
                 )
             }
             Request::Flush => {
-                self.cache.lock().unwrap().flush(tenant);
+                self.cache.lock().unwrap().flush(access);
                 Reply::Simple("OK")
             }
             Request::Kill { .. } => not_busy(),
@@ -360,9 +433,7 @@ impl Scripting {
                 let source = match target {
                     Target::Script(source) => source,
                     Target::Digest(sha) => {
-                        let Some(source) =
-                            self.cache.lock().unwrap().lookup(access.namespace, &sha)
-                        else {
+                        let Some(source) = self.cache.lock().unwrap().lookup(access, &sha) else {
                             return Ok(Reply::error(
                                 "NOSCRIPT No matching script. Please use EVAL.",
                             ));
@@ -450,10 +521,7 @@ impl Scripting {
         };
         drop(active);
         if compiled && let Some(source) = to_cache {
-            self.cache
-                .lock()
-                .unwrap()
-                .insert(access.namespace, digest(&source), source);
+            self.remember(txn, access, digest(&source), source).await?;
         }
         Ok(if control.killed() {
             Reply::error("ERR Script killed by user")

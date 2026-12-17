@@ -97,6 +97,16 @@ impl<'a> Input<'a> {
 
     fn term(&mut self, quoted: bool) -> Result<Vec<u8>, Reply> {
         let text = if quoted { self.remaining } else { self.rest() };
+        if !quoted {
+            let end = text
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '|' | '}'))
+                .unwrap_or(text.len());
+            let candidate = &text[..end];
+            if numeric_tag(candidate) {
+                self.remaining = &text[end..];
+                return Ok(candidate.as_bytes().to_vec());
+            }
+        }
         let mut iter = text.char_indices();
         let mut value = String::new();
         while let Some((at, ch)) = iter.next() {
@@ -152,6 +162,24 @@ impl<'a> Input<'a> {
             .unwrap_or(rest.len());
         self.remaining = &rest[end..];
         rest[..end].parse().map_err(|_| invalid())
+    }
+}
+
+fn numeric_tag(term: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let term = term.strip_prefix('-').unwrap_or(term);
+    let mantissa = match term.split_once(['e', 'E']) {
+        Some((mantissa, exponent))
+            if digits(exponent.strip_prefix(['-', '+']).unwrap_or(exponent)) =>
+        {
+            mantissa
+        }
+        Some(_) => return false,
+        None => term,
+    };
+    match mantissa.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(mantissa),
     }
 }
 

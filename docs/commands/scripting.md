@@ -9,7 +9,7 @@
 | `SCRIPT KILL` | Cancels an active script before its first write command. |
 
 In this table, `EXISTS` and `FLUSH` are forms of `SCRIPT`.
-The script cache is volatile. It holds up to 128 sources or 4 MiB.
+The script cache is volatile. The default databases share a limit of 128 sources and 4 MiB. Each named namespace has a limit of 32 sources and 128 KiB.
 
 ## Function commands
 
@@ -31,6 +31,10 @@ If a Lua error or a limit stops an invocation, the earlier successful writes sta
 Replies wait for WAL durability.
 
 ## Limits
+
+Lua scripts and functions can use `cjson.encode`, `cjson.decode`, `cjson.null`, the `cmsgpack` pack and unpack functions, and the `bit` functions.
+Use `redis.log` with `LOG_DEBUG`, `LOG_VERBOSE`, `LOG_NOTICE`, or `LOG_WARNING` from the `redis` table. A log message can use up to 4,096 bytes.
+The encoding helpers use the script instruction budget. Each helper accepts or returns up to 256 KiB and examines up to 4,096 values and table entries. JSON and MessagePack decoding allow up to 32 levels. MessagePack packing writes null in place of a table at level 16.
 
 Each invocation has these limits.
 

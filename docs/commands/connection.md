@@ -29,6 +29,10 @@ ACL categories, tips, rich key specifications, and subcommand details are empty.
 
 `KILL`, `PAUSE`, `UNPAUSE`, and `UNBLOCK` require the operator. `CLIENT` is unavailable inside `MULTI`.
 
+`CLIENT INFO` describes the current connection. `CLIENT LIST` shows all connections to the operator.
+If you use the default user, `CLIENT LIST` shows only default connections. If you use a namespace token, it shows only connections in your namespace.
+The same rules apply when you use a filter.
+
 ## Transactions
 
 | Commands | Behavior |
@@ -87,6 +91,7 @@ The server rejects `SHUTDOWN` inside `MULTI`, and `SHUTDOWN` aborts `EXEC`. `BGS
 | `CONFIG GET pattern [pattern ...]`, `SET name value [name value ...]`, `REWRITE` | Reads, changes, or saves diagnostic settings. `SET` validates all pairs before it applies them. Patterns can use up to 127 bytes. |
 
 `CONFIG`, `MONITOR`, `SLOWLOG RESET`, and `LATENCY RESET` require the operator.
+If you use a namespace token, `INFO` omits client, traffic, persistence, and replication data. `STATS`, `LATENCY`, and `SLOWLOG` are unavailable with a namespace token.
 Of these diagnostic commands, only `MEMORY` and `OBJECT` can run inside `MULTI`.
 
 | Setting | Default and range |

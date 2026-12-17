@@ -21,7 +21,12 @@ python3 scripts/tls-check.py
 python3 scripts/backup-check.py
 python3 scripts/client-smoke.py
 PYTHONPATH=scripts python3 -m wire_checks.replication --faults
-PYTHONPATH=scripts python3 -m wire_checks.failover --faults
+# Host idle sleep can exhaust a durable handoff deadline during the fixture.
+failover=(python3 -m wire_checks.failover --faults)
+if [[ $(uname -s) == Darwin ]]; then
+    failover=(/usr/bin/caffeinate -i "${failover[@]}")
+fi
+PYTHONPATH=scripts "${failover[@]}"
 python3 scripts/qualification.py --tls >target/parity-f0/qualification.json
 
 # Build the last format-1-only revision used for compatibility testing.

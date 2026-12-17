@@ -3,7 +3,7 @@
 | Commands | Options and replies |
 | --- | --- |
 | `GET`, `MGET`, `STRLEN` | `GET` returns a bulk string or null. `MGET` returns null for each key that is missing or that has a different type. `STRLEN` returns the byte count. |
-| `SET`, `MSET` | `SET` accepts `NX`, `XX`, `GET`, `EX`, `PX`, `EXAT`, `PXAT`, and `KEEPTTL`. `GET` returns the previous value. `MSET` writes key/value pairs. |
+| `SET`, `MSET` | `SET` accepts `NX`, `XX`, `IFEQ`, `IFNE`, `IFDEQ`, `IFDNE`, `GET`, `EX`, `PX`, `EXAT`, `PXAT`, and `KEEPTTL`. `GET` returns the previous value. `MSET` writes key/value pairs. |
 | `SETNX`, `MSETNX` | If all target keys are absent, write. If a target key exists, do not write. A repeated key in `MSETNX` uses the last value. |
 | `SETEX`, `PSETEX` | Set a string with a deadline in seconds or milliseconds. |
 | `GETSET`, `GETDEL`, `GETEX` | Return the old value. `GETSET` replaces the value and clears its deadline. `GETDEL` deletes the value. `GETEX` accepts `EX`, `PX`, `EXAT`, `PXAT`, or `PERSIST`. |
@@ -13,6 +13,10 @@
 | `LCS` | Accepts `LEN` or `IDX`. Index output supports `MINMATCHLEN` and `WITHMATCHLEN`. `IDX` returns RESP2 pairs or a RESP3 map. |
 
 ## Additional string commands
+
+With `SET`, `IFEQ` and `IFNE` compare bytes. `IFDEQ` and `IFDNE` compare a 16-character XXH3-64 digest without regard to case.
+If the key is missing, the two equality conditions fail and the two inequality conditions succeed.
+If the key has a different type, the command returns a type error. Use only one condition. A failed condition leaves the value and deadline in place.
 
 Redis 7.2 does not have these commands.
 

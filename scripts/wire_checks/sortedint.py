@@ -20,6 +20,20 @@ def members(*ids):
     return b"*", [(b"$", str(id).encode()) for id in ids]
 
 
+def dump_as_set(actual, pin, redis, protocol):
+    expected = set(members(0, 16, 9007199254740993, MAX)[1])
+    for index, source in enumerate((pin, actual)):
+        key = f"si-dump-{protocol}-{index}"
+        assert source.command("SIADD", key, 0, 16, 9007199254740993, MAX) == (b":", 4)
+        tag, payload = source.command("DUMP", key)
+        assert tag == b"$" and payload, (tag, payload)
+        for target in (actual, pin, redis):
+            assert target.command("RESTORE", key + "-set", 0, payload, "REPLACE") == OK
+            assert target.command("TYPE", key + "-set") == (b"+", b"set")
+            tag, elements = target.command("SMEMBERS", key + "-set")
+            assert tag in (b"*", b"~") and set(elements) == expected, elements
+
+
 def compare_pin(actual, expected, observer, pin_observer, protocol):
     for client in (actual, expected, observer, pin_observer):
         assert client.command("HELLO", protocol)[0] == (b"*" if protocol == 2 else b"%")
@@ -218,10 +232,13 @@ def main():
     args = parser.parse_args()
     absent_from_redis(NAMES)
     with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as destination:
-        with reference("kvrocks") as pin, daemon(data) as (process, address), daemon(destination) as (_, target):
+        with reference("kvrocks") as pin, reference("redis") as stock, Client(stock) as redis, \
+             daemon(data) as (process, address), daemon(destination) as (_, target):
             with Client(address) as actual, Client(pin) as expected, Client(address) as observer, Client(pin) as pin_observer:
                 for protocol in (2, 3):
                     key = compare_pin(actual, expected, observer, pin_observer, protocol)
+                    redis.command("HELLO", protocol)
+                    dump_as_set(actual, expected, redis, protocol)
                 distinct_duplicates(actual, expected)
                 seeded_ranges(actual, expected)
                 local_limits(actual)

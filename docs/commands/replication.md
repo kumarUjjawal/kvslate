@@ -46,6 +46,7 @@ If the count is positive and the timeout is zero, it waits until the connection 
 | `WAIT replicas timeout-ms` | Integer count of connected replicas that durably applied the last captured commit of this connection. The details follow this table. |
 
 A primary returns `[master, offset, replicas]` for `ROLE`. Each entry for an online replica contains bulk strings for the IP, the port, and the applied offset.
+If replication is on, a namespace token does not give access to `ROLE`.
 A replica returns `[slave, host, port, state, applied-offset]`. The top-level offsets and the replica port are integers.
 A replica without an installed checkpoint reports offset `-1`.
 

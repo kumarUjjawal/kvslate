@@ -20,6 +20,7 @@ A JSON array of strings can supply tags directly.
 
 The schema accepts concrete JSON paths such as `$.brand`, without an alias.
 A filter must use a simple field identifier. Paths with punctuation can appear in `RETURN` and `FT.TAGVALS`.
+In a TAG filter, `@field:{3.14}` and `@field:{3\.14}` match the same tag.
 
 `*` matches all documents. `@brand:{acme|contoso}` matches tags and `@price:[10 20]` matches numbers.
 A `(` before an endpoint excludes the endpoint. `-inf` and `+inf` are open ends.
