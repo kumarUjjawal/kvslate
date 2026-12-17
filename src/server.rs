@@ -112,6 +112,8 @@ pub async fn configure_capture(
 
 #[derive(Clone, Default)]
 pub struct EngineOptions {
+    /// Flush the WAL when a reply waits for it, without a wait for the flush timer.
+    pub eager_flush: bool,
     pub point_read_slots: usize,
     pub capture: CaptureMode,
     pub replication: Option<Arc<Replication>>,
@@ -154,6 +156,7 @@ pub async fn serve_with_point_reads(
         tls,
         recorder,
         EngineOptions {
+            eager_flush: false,
             point_read_slots,
             capture,
             replication: None,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use slatedb::{Db, DbStatus};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::admin::{Admin, Command as AdminCommand, SAVE_UNSUPPORTED, Stop};
@@ -135,20 +135,53 @@ struct Publication {
     permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
+/// Starts a WAL flush when a reply waits for one.
+///
+/// One flush runs at a time. Commits that arrive during a flush share the next one.
+#[derive(Clone, Default)]
+struct WalFlusher(Option<Arc<Notify>>);
+
+impl WalFlusher {
+    fn start(db: Arc<Db>, tasks: &mut JoinSet<()>) -> Self {
+        let wake = Arc::new(Notify::new());
+        let waiting = wake.clone();
+        tasks.spawn(async move {
+            loop {
+                waiting.notified().await;
+                // A failed flush closes the database. Its status reports the cause.
+                if db.flush().await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self(Some(wake))
+    }
+
+    fn request(&self, status: &watch::Receiver<DbStatus>, sequence: u64) {
+        if let Some(wake) = &self.0
+            && status.borrow().durable_seq < sequence
+        {
+            wake.notify_one();
+        }
+    }
+}
+
 impl Publication {
     fn publish(
         self,
         mut result: Applied,
+        flusher: &WalFlusher,
         status: watch::Receiver<DbStatus>,
         budget: Duration,
         metrics: Arc<EngineMetrics>,
         pubsub: Arc<Registry>,
-    ) -> impl Future<Output = Result<(), EngineError>> {
+    ) -> impl Future<Output = Result<(), EngineError>> + use<> {
         let applied = Instant::now();
         let sequence_gap = result.sequence.saturating_sub(status.borrow().durable_seq);
         let queue = self.started - self.admitted;
         let execution = applied - self.started;
         metrics.record_execution(self.point_read, queue, execution, sequence_gap);
+        flusher.request(&status, result.sequence);
         async move {
             crate::wait_durable(status, result.sequence, budget).await?;
             let published = Instant::now();
@@ -311,13 +344,20 @@ async fn run(
     let status = db.subscribe();
     let mut closed = status.clone();
     let mut publishes = JoinSet::new();
+    let mut flushes = JoinSet::new();
     let EngineOptions {
+        eager_flush,
         point_read_slots,
         capture,
         replication,
         cluster,
         ..
     } = options;
+    let flusher = if eager_flush {
+        WalFlusher::start(db.clone(), &mut flushes)
+    } else {
+        WalFlusher::default()
+    };
     let read_slots = Arc::new(Semaphore::new(point_read_slots));
     let mut now = 0;
     let mut image = 0u64;
@@ -348,6 +388,7 @@ async fn run(
         waiters.clean_up(Instant::now(), status.borrow().durable_seq);
         let request = if let Some((ticket, sequence)) = waiters.next_ready() {
             if status.borrow().durable_seq < sequence {
+                flusher.request(&status, sequence);
                 let durable = crate::wait_durable(status.clone(), sequence, budget);
                 tokio::pin!(durable);
                 loop {
@@ -646,6 +687,7 @@ async fn run(
                 let status = status.clone();
                 let metrics = metrics.clone();
                 let pubsub = pubsub.clone();
+                let flusher = flusher.clone();
                 metrics.snapshot_reads.increment(1);
                 publishes.spawn(async move {
                     let root = tokio::select! {
@@ -662,7 +704,9 @@ async fn run(
                         ttl_rewrite_bytes: 0,
                         registration: None,
                     };
-                    publication.publish(result, status, budget, metrics, pubsub).await
+                    publication
+                        .publish(result, &flusher, status, budget, metrics, pubsub)
+                        .await
                 });
                 continue;
             }
@@ -755,6 +799,7 @@ async fn run(
                     let unblocked = waiters.unblock(client, as_error);
                     let count = i64::from(unblocked.is_some());
                     if let Some((response, reply, sequence)) = unblocked {
+                        flusher.request(&status, sequence);
                         let status = status.clone();
                         publishes.spawn(async move {
                             crate::wait_durable(status, sequence, budget).await?;
@@ -907,6 +952,7 @@ async fn run(
         let ordered = !result.effects.pushes.is_empty();
         let publish = publication.publish(
             result,
+            &flusher,
             status.clone(),
             budget,
             metrics.clone(),
@@ -1050,6 +1096,55 @@ mod tests {
             panic!("expected data command")
         };
         command
+    }
+
+    #[tokio::test]
+    async fn eager_flush_releases_replies_without_a_flush_timer() {
+        let db = Arc::new(
+            Db::builder("eager", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::noop(),
+            EngineOptions {
+                eager_flush: true,
+                ..Default::default()
+            },
+        );
+        for round in 0..50 {
+            let mut calls = JoinSet::new();
+            for _ in 0..16 {
+                let engine = engine.clone();
+                calls.spawn(async move { engine.execute(data(&["INCR", "n"]), 1).await });
+            }
+            let mut replies = Vec::new();
+            while let Some(reply) = calls.join_next().await {
+                let Some(Reply::Integer(n)) = reply.unwrap() else {
+                    panic!("expected an integer")
+                };
+                replies.push(n);
+            }
+            replies.sort();
+            assert!(replies.into_iter().eq(round * 16 + 1..=round * 16 + 16));
+            let status = db.status();
+            assert!(status.close_reason.is_none());
+        }
+        drop(engine);
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        db.close().await.unwrap();
     }
 
     #[tokio::test]

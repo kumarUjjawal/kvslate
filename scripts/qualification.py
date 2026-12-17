@@ -313,7 +313,7 @@ def run(data, settings, args, transport, ca_cert):
         "commands_per_connection_per_operation": count,
         "pipeline": pipeline,
         "point_read_slots": args.point_read_slots,
-        "wal_flush_ms": int(settings.get("KVSLATE_FLUSH_MS", 100 if args.s3 else 10)),
+        "wal_flush_ms": int(settings.get("KVSLATE_FLUSH_MS", 100 if args.s3 else 0)),
         "value_bytes": value_size,
         "key_distribution": "one hot read key and one overwrite key per client; even 50/50 mix",
         "ttl_ms_on_each_write": args.ttl_ms,

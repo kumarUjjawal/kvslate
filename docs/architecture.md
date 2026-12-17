@@ -23,6 +23,9 @@ A write reply carries the sequence of its commit. A read or state-dependent erro
 Kvslate releases that reply only after SlateDB makes the sequence durable.
 SlateDB can flush several commits together. The engine can process more commands while clients wait for that flush.
 
+With a flush interval of 0, a waiting reply starts a flush. Only one flush runs at a time.
+Commits that arrive during a flush share the next flush.
+
 Argument errors and session-only commands can return without a storage wait. Replies on each connection are in request order.
 
 If concurrent snapshot slots are enabled, an eligible standalone `GET` captures a snapshot and its time in engine order.

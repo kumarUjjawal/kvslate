@@ -69,7 +69,7 @@ Set environment variables before you start `kvslated`.
 | `KVSLATE_PASSWORD` | Password for the `default` user. S3 mode and TLS require it. |
 | `KVSLATE_TLS_CERT`, `KVSLATE_TLS_KEY` | Paths to a PEM certificate chain and private key. Set both for TLS. Listeners outside loopback require authenticated TLS. |
 | `KVSLATE_OPERATOR_PASSWORD` | Optional password for the `operator` user. It must be different from the default password. |
-| `KVSLATE_FLUSH_MS` | Flush interval of the write-ahead log. The default is 10 ms for local storage or 100 ms for S3. The range is 1 to 2,000 ms. |
+| `KVSLATE_FLUSH_MS` | Flush interval of the write-ahead log. The range is 0 to 2,000 ms. With 0, a flush starts when a reply waits for it. The default is 0 for local storage or 100 ms for S3. On S3, a smaller value decreases latency and increases the number of `PUT` requests. |
 | `KVSLATE_CACHE_MIB` | Size of the SlateDB cache in MiB. The default is 0. A value of 0 disables the cache. |
 | `KVSLATE_CHANGE_CAPTURE` | Durable change capture. To enable it, set the variable to `1`. The default is `0`. |
 | `KVSLATE_CLUSTER` | For cluster mode, set the variable to `1`. Activation requires an empty prefix. An operator password is necessary to set the topology. The default is `0`. |

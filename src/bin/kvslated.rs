@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use slatedb::Db;
-use slatedb::config::Settings;
+use slatedb::config::{GarbageCollectorDirectoryOptions, Settings};
 use slatedb::object_store::{ObjectStore, local::LocalFileSystem, path::Path};
 use tokio::net::TcpListener;
 use tokio_rustls::{
@@ -114,12 +114,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(|value| value.parse::<u64>())
         .transpose()?
         .unwrap_or(match backend {
-            Backend::Local(_) => 10,
+            Backend::Local(_) => 0,
             Backend::S3(_) => 100,
         });
-    if !(1..=2000).contains(&flush) {
-        return Err("KVSLATE_FLUSH_MS must be between 1 and 2000".into());
+    if flush > 2000 {
+        return Err("KVSLATE_FLUSH_MS must be between 0 and 2000".into());
     }
+    // Zero flushes when a reply waits. The timer then covers background commits only.
+    let eager_flush = flush == 0;
+    let flush = if eager_flush { 10 } else { flush };
     let point_read_slots = optional_env("KVSLATE_POINT_READ_SLOTS")?
         .map(|value| value.parse::<usize>())
         .transpose()?
@@ -162,11 +165,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             prefix.clone(),
         ),
     };
+    let mut settings = Settings {
+        flush_interval: Some(Duration::from_millis(flush)),
+        ..Settings::default()
+    };
+    if eager_flush {
+        // Eager flushes can create thousands of WAL files each second. Collect them
+        // early. Fence files protect against stale writers and have a separate policy.
+        settings
+            .garbage_collector_options
+            .get_or_insert_default()
+            .wal_options = Some(GarbageCollectorDirectoryOptions {
+            interval: Some(Duration::from_secs(5)),
+            min_age: Duration::from_secs(10),
+            dry_run: false,
+        });
+    }
     let builder = Db::builder(prefix, store)
-        .with_settings(Settings {
-            flush_interval: Some(Duration::from_millis(flush)),
-            ..Settings::default()
-        })
+        .with_settings(settings)
         .with_metrics_recorder(metrics.clone());
     let builder = if cache_mib == 0 {
         builder.with_db_cache_disabled()
@@ -228,6 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tls,
         &app_metrics,
         kvslate::server::EngineOptions {
+            eager_flush,
             point_read_slots,
             capture,
             replication,
