@@ -12,7 +12,7 @@ use crate::command::connection::{self, ClientCommand, ConnectionCommand, KillFil
 use crate::command::keys::{KeyCommand, NamespaceCommand, database};
 use crate::command::scans::ScanCommand;
 use crate::command::{self, Command};
-use crate::engine::{ClientWrite, Engine, Job, WritePosition};
+use crate::engine::{ClientWrite, Engine, Job, Pipeline, WritePosition};
 use crate::keyspace::Access;
 use crate::pubsub::{Inbox, Registry};
 use crate::resp::{MAX_FRAME, Protocol, Reply};
@@ -329,6 +329,20 @@ impl Session {
         self.connections.wait_to_admit(writes).await;
     }
 
+    pub(crate) fn can_pipeline(&self) -> bool {
+        self.user.is_some()
+            && self.transaction.is_none()
+            && matches!(self.reply_mode, ReplyMode::On)
+            && !self.monitoring
+            && !self.pubsub.subscribed(self.id)
+            && self
+                .connections
+                .pause
+                .borrow()
+                .deadline(true)
+                .is_none_or(|deadline| deadline <= Instant::now())
+    }
+
     pub(crate) fn may_block(&self, name: &[u8]) -> bool {
         self.transaction.is_none() && command::may_block(name)
     }
@@ -457,9 +471,12 @@ impl Session {
         &self.connections.traffic
     }
 
-    pub(crate) fn complete_command(&self, elapsed: Duration) {
-        self.diagnostics()
-            .record(self.properties.command, self.id, elapsed);
+    pub(crate) fn command_name(&self) -> &'static str {
+        self.properties.command
+    }
+
+    pub(crate) fn complete_command(&self, command: &'static str, elapsed: Duration) {
+        self.diagnostics().record(command, self.id, elapsed);
     }
 
     pub(crate) fn diagnostics(&self) -> &Diagnostics {
@@ -510,6 +527,7 @@ impl Session {
         args: Vec<Bytes>,
         size: usize,
         engine: &Engine,
+        pipeline: Option<&mut Pipeline>,
     ) -> Option<(Reply, bool)> {
         self.cluster_route = None;
         self.traffic().commands.fetch_add(1, Relaxed);
@@ -982,9 +1000,15 @@ impl Session {
                             .await?
                     }
                     Data(command) => {
-                        engine
-                            .execute_client(command, size, access, self.client_write(writes))
-                            .await?
+                        let client_write = self.client_write(writes);
+                        if let Some(pipeline) = pipeline {
+                            pipeline.push(command, size, access, client_write);
+                            Reply::Silent
+                        } else {
+                            engine
+                                .execute_client(command, size, access, client_write)
+                                .await?
+                        }
                     }
                     PubSub(action) => {
                         engine

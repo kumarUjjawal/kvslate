@@ -38,7 +38,7 @@ def skeleton():
                     assert c.reply()[1].startswith(b"ERR Protocol error:")
                     assert c.reader.read(1) == b""
             with ExitStack() as clients:
-                for _ in range(64):
+                for _ in range(128):
                     client = clients.enter_context(Client(address))
                     assert client.command("PING") == (b"+", b"PONG")
                 with Client(address) as rejected:
@@ -51,7 +51,25 @@ def skeleton():
                 assert c.command("GET", b"\0\xff") == (b"$", value)
             cli[4] = str(address[1])
             assert subprocess.check_output([*cli, "GET", "from-cli"]) == value + b"\n"
-    print("skeleton: redis-cli binary SET/GET, SIGKILL replay, fragmented frames, FIFO pipeline, malformed lengths and connection saturation passed")
+    admission_saturation()
+    print("skeleton: redis-cli binary SET/GET, SIGKILL replay, fragmented frames, FIFO pipeline, malformed lengths, engine admission and connection saturation passed")
+
+
+def admission_saturation():
+    with tempfile.TemporaryDirectory() as data:
+        with daemon(data, KVSLATE_FLUSH_MS="500") as (_, address), ExitStack() as stack:
+            clients = [stack.enter_context(Client(address)) for _ in range(64)]
+            for i, client in enumerate(clients):
+                client.sock.sendall(frame("SET", f"admission:{i}", i))
+            for client in clients:
+                assert client.reply() == (b"+", b"OK")
+            for i, client in enumerate(clients):
+                increment = frame("INCR", f"admission:{i}")
+                client.sock.sendall(increment + increment)
+            for i, client in enumerate(clients):
+                assert client.reply() == (b":", i + 1)
+                assert client.reply() == (b":", i + 2)
+            assert clients[0].command("DBSIZE") == (b":", len(clients))
 
 
 def bootstrap():
@@ -592,7 +610,7 @@ def info_sections():
                 assert int(data[b"uptime_in_seconds"]) >= 0
                 assert abs(int(data[b"server_time_usec"]) / 1_000_000 - time.time()) < 5
                 if local:
-                    assert int(data[b"tcp_port"]) == address[1] and int(data[b"maxclients"]) == 64
+                    assert int(data[b"tcp_port"]) == address[1] and int(data[b"maxclients"]) == 128
                 initial = fields(text(c.command("INFO", "STATS"), proto))
                 c.sock.sendall(frame("PING") + frame("ECHO", b"\x00\xff") + frame("INFO", "stats"))
                 assert [c.reply(), c.reply()] == [(b"+", b"PONG"), (b"$", b"\x00\xff")]
@@ -711,6 +729,19 @@ def diagnostics():
                     assert client.command("SLOWLOG", "GET", -2) == (b"-", b"ERR count should be greater than or equal to -1")
                 else:
                     assert client.command("SLOWLOG", "GET", 0)[1]
+
+            if local:
+                assert observer.command("CONFIG", "SET", "slowlog-log-slower-than", 0) == ok
+                assert observer.command("SLOWLOG", "RESET") == ok
+                pipeline_key = "diag-pipeline"
+                client.sock.sendall(
+                    frame("SET", pipeline_key, 1) + frame("GET", pipeline_key) + frame("INCR", pipeline_key)
+                )
+                assert [client.reply() for _ in range(3)] == [ok, (b"$", b"1"), (b":", 2)]
+                tag, entries = observer.command("SLOWLOG", "GET", 3)
+                assert tag == b"*"
+                assert [entry[3][1][0][1] for _, entry in entries] == [b"incr", b"get", b"set"]
+                assert observer.command("CONFIG", "SET", "slowlog-log-slower-than", 10_000) == ok
             assert observer.command("MONITOR") == ok
             if local:
                 assert client.command("AUTH", "operator", "diag-operator") == ok

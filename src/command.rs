@@ -111,6 +111,13 @@ pub(crate) fn may_block(name: &[u8]) -> bool {
     lookup(name).is_some_and(|spec| spec.blocking)
 }
 
+pub(crate) fn pipeline_command(name: &[u8]) -> bool {
+    // Keyed writes can join a group if they cannot park the connection.
+    lookup(name).is_some_and(|spec| {
+        spec.name == "get" || spec.writes && spec.first_key != 0 && !spec.blocking
+    })
+}
+
 fn lookup(name: &[u8]) -> Option<&'static Spec> {
     specs().find(|spec| name.eq_ignore_ascii_case(spec.name.as_bytes()))
 }

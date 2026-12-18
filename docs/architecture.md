@@ -25,6 +25,12 @@ SlateDB can flush several commits together. The engine can process more commands
 
 With a flush interval of 0, a waiting reply starts a flush. Only one flush runs at a time.
 Commits that arrive during a flush share the next flush.
+If the input buffer contains several eligible commands, the session can admit them as a group.
+With a flush interval of 0, the engine requests a flush after it applies the group.
+Each command keeps its own commit or snapshot sequence.
+The session sends replies in request order.
+The group can include `GET` and nonblocking write commands that take key arguments.
+Commands inside a transaction use the transaction rules.
 
 Argument errors and session-only commands can return without a storage wait. Replies on each connection are in request order.
 
@@ -124,14 +130,19 @@ If a subscriber queue becomes full, Kvslate disconnects that subscriber.
 
 | Item | Limit |
 | --- | --- |
-| Connection | 64 concurrent connections. One command in flight per connection. |
+| Connection | 128 concurrent connections. One command or one group of up to 16 pipelined commands per connection. |
 | Request and reply | 1 MiB and 1,024 arguments per request. The standard reply limit is 2 MiB. |
 | Collection snapshots | Two reads can use the large budget at the same time. The large budget allows 131,072 rows and up to 16 MiB each for temporary data and the encoded reply. |
-| Engine admission | 32 requests and 8 MiB total. |
+| Engine admission | 64 commands or groups and 8 MiB of request frames in total. Up to 64 commands can belong to groups that wait or run. |
 | Blocked requests | 32 parked requests and 8 MiB total. Each request can use up to 32 keys. |
 | Transaction | 128 queued commands and 1 MiB of frames. Up to 256 watched keys and 1 MiB of key bytes. |
-| Time | Two seconds for a socket write. Ten seconds each for engine work and durability. |
+| Time | Two seconds for a socket write. Ten seconds each for admission, engine work, and durability. |
 | Collection work | Many operations limit work to 4,096 rows and 2 MiB. The applicable [command page](commands/README.md) gives the limit. |
+
+If the engine has no admission capacity, a connection waits for up to 10 seconds.
+Each connection can wait with one command or one group. A replica receiver can also wait for one admission.
+The connection keeps the waiting command and input that it already received.
+If the deadline passes for a data command, Kvslate returns a retry error before it runs the command.
 
 For the collection snapshot commands, the ordered engine selects one read-only snapshot.
 The standard limit is 4,096 rows and 2 MiB.

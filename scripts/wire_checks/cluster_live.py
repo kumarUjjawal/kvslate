@@ -36,6 +36,13 @@ def live_move(cluster, large=False, faults=False):
         for part in extra:
             assert source.command("SET", part, b"\x00\xff" * (12 * 1024)) == OK
         queries.extend(("GET", part) for part in extra)
+        # A large TLS reply can reach the socket's write limit. Each prepare
+        # reads a fresh image with no subsequent request on that peer connection.
+        for attempt in range(12):
+            assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
+            reply = target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE")
+            assert reply == OK, (attempt, reply)
+            assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "ABORT") == OK
     start = time.monotonic()
     assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
     _, token, _ = status(source, slot)

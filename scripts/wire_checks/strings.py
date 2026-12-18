@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from .runner import Client, compare_references, daemon, frame, reference, transcript
 
@@ -135,6 +136,37 @@ def p1_reopen():
             expect(client, ("GET", "delete"), (b"$", None))
             expect(client, ("GET", "persist"), (b"$", b"forever\0"))
     print("strings/P1: delayed mutation replies and acknowledged values and deadlines after SIGKILL passed")
+
+
+def pipelined_durability():
+    with tempfile.TemporaryDirectory() as data:
+        keys = [f"pipeline:{i}" for i in range(11)]
+        with daemon(data) as (writer, address), Client(address) as client:
+            wal = Path(data) / "kvslate" / "wal"
+            before = set(wal.iterdir())
+            writes = [("SET", key, f"value:{i}") for i, key in enumerate(keys)]
+            pipeline(client, [
+                *writes, ("HSET", "pipeline:hash", "field", "value"),
+                ("GET", keys[0]), ("SET", keys[0], "new", "GET"),
+                ("GET", keys[0]), ("GET", keys[-1]),
+            ], [
+                *([OK] * len(writes)), (b":", 1), (b"$", b"value:0"), (b"$", b"value:0"),
+                (b"$", b"new"), (b"$", b"value:10"),
+            ])
+            writer.kill()
+            assert writer.wait(timeout=5) == -9
+            flushes = len(set(wal.iterdir()) - before)
+            assert 1 <= flushes <= 4, flushes
+        with daemon(data) as (_, address), Client(address) as client:
+            expect(client, ("DBSIZE",), (b":", len(keys) + 1))
+            expect(client, ("HGET", "pipeline:hash", "field"), (b"$", b"value"))
+            for i, key in enumerate(keys):
+                expect(client, ("GET", key), (b"$", b"new" if i == 0 else f"value:{i}".encode()))
+
+            value = b"x" * (768 * 1024)
+            expect(client, ("SET", "pipeline:large", value), OK)
+            pipeline(client, [("GET", "pipeline:large")] * 3, [(b"$", value)] * 3)
+
 
 
 def crash_reopen(name, before, after):
@@ -719,6 +751,7 @@ def strings():
     parity_cases("P1", p1_cases)
     conditional_set_roles()
     p1_reopen()
+    pipelined_durability()
     parity_cases("P2 binary editing", binary_string_cases)
     binary_string_reopen()
     parity_cases("P2 atomic strings", atomic_string_cases)

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, atomic::Ordering::Relaxed};
@@ -11,6 +12,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::admin::Stop;
+use crate::command::pipeline_command;
 use crate::engine::{Engine, WORK_BUDGET};
 use crate::pubsub::{Delivery, Inbox, QUEUE_ENTRIES};
 use crate::resp::{Decoder, MAX_FRAME, MAX_REPLY, Protocol, Reply};
@@ -18,7 +20,8 @@ use crate::session::{Connections, Session};
 use crate::storage;
 use crate::telemetry::MonitorEvent;
 
-pub(crate) const MAX_CONNECTIONS: usize = 64;
+pub(crate) const MAX_CONNECTIONS: usize = 128;
+const MAX_PIPELINE: usize = 16;
 const WRITE_BUDGET: Duration = Duration::from_secs(2);
 pub const MAX_POINT_READ_SLOTS: usize = 8;
 pub use crate::cluster::Cluster;
@@ -359,6 +362,20 @@ async fn run_connection(
     }
 }
 
+type Frame = (Vec<Bytes>, usize);
+type DecodedFrame = Result<Frame, &'static str>;
+
+fn next_frame(
+    decoder: &mut Decoder,
+    input: &mut BytesMut,
+    lookahead: &mut VecDeque<DecodedFrame>,
+) -> Result<Option<Frame>, &'static str> {
+    match lookahead.pop_front() {
+        Some(frame) => frame.map(Some),
+        None => decoder.decode(input),
+    }
+}
+
 async fn connection(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     engine: Engine,
@@ -370,8 +387,10 @@ async fn connection(
     let mut decoder = Decoder::default();
     let mut input = BytesMut::new();
     let mut chunk = [0; 8192];
+    let mut lookahead = VecDeque::new();
+    let mut pipeline_fallback = 0;
     while drain.borrow().is_none() {
-        let (args, size) = match decoder.decode(&mut input) {
+        let (args, size) = match next_frame(&mut decoder, &mut input, &mut lookahead) {
             Ok(Some(frame)) => frame,
             Ok(None) if input.len() < MAX_FRAME => {
                 let count = tokio::select! {
@@ -426,6 +445,7 @@ async fn connection(
                 crate::replication::Upgrade::parse(&args),
                 session.replication_ip(),
             ) && input.is_empty()
+                && lookahead.is_empty()
                 && upgrade.accepts(engine.cluster.as_deref())
             {
                 return tokio::select! {
@@ -484,6 +504,85 @@ async fn connection(
                 input.extend_from_slice(&chunk[..count]);
             }
         }
+        if pipeline_fallback != 0 {
+            pipeline_fallback -= 1;
+        } else if (!input.is_empty() || !lookahead.is_empty())
+            && pipeline_command(&args[0])
+            && session.can_pipeline()
+        {
+            // Use complete frames already in memory. Session commands, scripts,
+            // and commands that can park are barriers between groups.
+            let mut frames = VecDeque::new();
+            let mut bytes = size;
+            for _ in 1..MAX_PIPELINE {
+                match next_frame(&mut decoder, &mut input, &mut lookahead).transpose() {
+                    Some(Ok((args, size))) if pipeline_command(&args[0]) => {
+                        frames.push_back((args, size));
+                        bytes += size;
+                    }
+                    Some(frame) => {
+                        lookahead.push_front(frame);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if !frames.is_empty()
+                && let Some(mut pipeline) = engine.try_pipeline(1 + frames.len(), bytes)
+            {
+                let mut replies = Vec::with_capacity(1 + frames.len());
+                for (args, size) in std::iter::once((args, size)).chain(frames) {
+                    let started = std::time::Instant::now();
+                    let Some((reply, _)) = session
+                        .handle(args, size, &engine, Some(&mut pipeline))
+                        .await
+                    else {
+                        return Ok(());
+                    };
+                    replies.push((
+                        reply,
+                        pipeline.pending.take(),
+                        session.command_name(),
+                        started,
+                    ));
+                }
+                if pipeline.submit(&engine).await.is_none() {
+                    return Ok(());
+                }
+                let mut output = Vec::new();
+                for (reply, pending, command, started) in replies {
+                    let reply = if let Some(pending) = pending {
+                        let Ok(reply) = pending.await else {
+                            return Ok(());
+                        };
+                        reply
+                    } else {
+                        reply
+                    };
+                    session.complete_command(command, started.elapsed());
+                    if output.len() + reply.encoded_upper_bound() > MAX_REPLY && !output.is_empty()
+                    {
+                        let written = write_encoded(&mut stream, &output, WRITE_BUDGET).await?;
+                        session
+                            .traffic()
+                            .output_bytes
+                            .fetch_add(written as u64, Relaxed);
+                        output.clear();
+                    }
+                    reply.encode(&mut output, session.protocol);
+                }
+                let written = write_encoded(&mut stream, &output, WRITE_BUDGET).await?;
+                session
+                    .traffic()
+                    .output_bytes
+                    .fetch_add(written as u64, Relaxed);
+                continue;
+            }
+            pipeline_fallback = frames.len();
+            for frame in frames.into_iter().rev() {
+                lookahead.push_front(Ok(frame));
+            }
+        }
         let started = std::time::Instant::now();
         let can_park = session.may_block(&args[0])
             || (engine.cluster.is_none() || engine.replication.is_some())
@@ -492,7 +591,7 @@ async fn connection(
         let mut buffered_bytes = 0;
         let mut push_bytes = 0;
         let response = {
-            let handling = session.handle(args, size, &engine);
+            let handling = session.handle(args, size, &engine, None);
             tokio::pin!(handling);
             loop {
                 // Observe disconnect while parked and preserve pipeline order.
@@ -524,7 +623,7 @@ async fn connection(
         let Some((reply, stop)) = response else {
             return Ok(());
         };
-        session.complete_command(started.elapsed());
+        session.complete_command(session.command_name(), started.elapsed());
         // A command's own pushes precede its normal reply. Limit each pass
         // so a continuously publishing peer cannot starve pipelined commands.
         for _ in 0..QUEUE_ENTRIES {
@@ -574,8 +673,7 @@ async fn write_reply(
     budget: Duration,
 ) -> io::Result<usize> {
     if let Reply::EncodedCollection(encoded) = reply {
-        tokio::time::timeout(budget, out.write_all(encoded)).await??;
-        return Ok(encoded.len());
+        return write_bytes(out, encoded, budget).await;
     }
     write_replies(out, std::slice::from_ref(reply), protocol, budget).await
 }
@@ -599,10 +697,31 @@ async fn write_replies(
     for reply in replies {
         reply.encode(&mut encoded, protocol);
     }
+    write_encoded(out, &encoded, budget).await
+}
+
+async fn write_encoded(
+    out: &mut (impl AsyncWrite + Unpin),
+    encoded: &[u8],
+    budget: Duration,
+) -> io::Result<usize> {
     if encoded.len() > MAX_REPLY {
         return Err(io::Error::other("response exceeds limit"));
     }
-    tokio::time::timeout(budget, out.write_all(&encoded)).await??;
+    write_bytes(out, encoded, budget).await
+}
+
+async fn write_bytes(
+    out: &mut (impl AsyncWrite + Unpin),
+    encoded: &[u8],
+    budget: Duration,
+) -> io::Result<usize> {
+    tokio::time::timeout(budget, async {
+        out.write_all(encoded).await?;
+        // TLS can buffer ciphertext when the socket cannot accept it yet.
+        out.flush().await
+    })
+    .await??;
     Ok(encoded.len())
 }
 

@@ -1,8 +1,8 @@
 mod waiters;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,13 +27,16 @@ use slatedb_common::metrics::MetricsRecorderHelper;
 use waiters::{CHECK_INTERVAL, Waiters};
 
 pub(crate) const WORK_BUDGET: Duration = Duration::from_secs(10);
-const WORK_COUNT: usize = 32;
+const WORK_COUNT: usize = 64;
+const PIPELINE_COMMANDS: usize = 64;
+const ADMISSION_TIMEOUT: &str = "TRYAGAIN Kvslate admission deadline exceeded";
 const MAX_TRACKED_RETIREMENTS: usize = 4096;
 const WORK_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Engine {
-    queue: mpsc::Sender<Request>,
+    queue: mpsc::Sender<Submission>,
+    pipeline_commands: Arc<Semaphore>,
     count: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     metrics: Arc<EngineMetrics>,
@@ -246,7 +249,93 @@ struct Request {
     access: Access,
     response: oneshot::Sender<Reply>,
     size: usize,
-    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    permits: Option<Admission>,
+}
+
+struct PipelineAdmission {
+    permits: OnceLock<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    _commands: OwnedSemaphorePermit,
+}
+
+enum Admission {
+    Single {
+        _count: OwnedSemaphorePermit,
+        _bytes: OwnedSemaphorePermit,
+    },
+    Pipeline {
+        _admission: Arc<PipelineAdmission>,
+    },
+}
+
+struct Submission {
+    first: Request,
+    following: VecDeque<Request>,
+}
+
+impl Submission {
+    fn single(first: Request) -> Self {
+        Self {
+            first,
+            following: VecDeque::new(),
+        }
+    }
+}
+
+pub(crate) struct Pipeline {
+    admission: Arc<PipelineAdmission>,
+    requests: VecDeque<Request>,
+    size: usize,
+    pub(crate) pending: Option<oneshot::Receiver<Reply>>,
+}
+
+impl Pipeline {
+    pub(crate) fn push(
+        &mut self,
+        command: DataCommand,
+        size: usize,
+        access: Access,
+        client_write: ClientWrite,
+    ) {
+        let (response, pending) = oneshot::channel();
+        self.requests.push_back(Request {
+            admitted: Instant::now(),
+            client_write,
+            command: command.into(),
+            access,
+            response,
+            size,
+            permits: Some(Admission::Pipeline {
+                _admission: self.admission.clone(),
+            }),
+        });
+        self.pending = Some(pending);
+    }
+
+    pub(crate) async fn submit(&mut self, engine: &Engine) -> Option<()> {
+        if let Some(first) = self.requests.pop_front() {
+            let count = 1 + self.requests.len();
+            match engine.admit(self.size).await {
+                Ok(Some(permits)) => self.admission.permits.set(permits).ok()?,
+                Ok(None) => return None,
+                Err(_) => {
+                    engine.metrics.rejected.increment(count as u64);
+                    for request in std::iter::once(first).chain(self.requests.drain(..)) {
+                        let _ = request.response.send(Reply::error(ADMISSION_TIMEOUT));
+                    }
+                    return Some(());
+                }
+            }
+            engine
+                .queue
+                .try_send(Submission {
+                    first,
+                    following: std::mem::take(&mut self.requests),
+                })
+                .ok()?;
+            engine.metrics.accepted.increment(count as u64);
+        }
+        Some(())
+    }
 }
 
 impl Job {
@@ -282,7 +371,7 @@ struct Publication {
     started: Instant,
     point_read: bool,
     response: oneshot::Sender<Reply>,
-    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    permits: Option<Admission>,
 }
 
 /// Starts a WAL flush when a reply waits for one.
@@ -393,6 +482,7 @@ impl Engine {
         let admin = Arc::new(Admin::new(db.clone(), options.stop_context.take()));
         let engine = Self {
             queue,
+            pipeline_commands: Arc::new(Semaphore::new(PIPELINE_COMMANDS)),
             count: Arc::new(Semaphore::new(WORK_COUNT)),
             bytes: Arc::new(Semaphore::new(WORK_BYTES)),
             metrics: metrics.clone(),
@@ -444,6 +534,59 @@ impl Engine {
             .await
     }
 
+    fn try_admit(&self, size: usize) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let count = self.count.clone().try_acquire_owned().ok()?;
+        let bytes = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(size as u32)
+            .ok()?;
+        Some((count, bytes))
+    }
+
+    pub(crate) fn try_pipeline(&self, commands: usize, size: usize) -> Option<Pipeline> {
+        // Reserve the reply capacity before parsing the group for admission.
+        let commands_permit = self
+            .pipeline_commands
+            .clone()
+            .try_acquire_many_owned(commands as u32)
+            .ok()?;
+        Some(Pipeline {
+            admission: Arc::new(PipelineAdmission {
+                permits: OnceLock::new(),
+                _commands: commands_permit,
+            }),
+            requests: VecDeque::with_capacity(commands),
+            size,
+            pending: None,
+        })
+    }
+
+    async fn admit(
+        &self,
+        size: usize,
+    ) -> Result<Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>, tokio::time::error::Elapsed>
+    {
+        if let Some(permits) = self.try_admit(size) {
+            return Ok(Some(permits));
+        }
+        let wait = async {
+            let count = self.count.clone().acquire_owned().await.ok()?;
+            let bytes = self
+                .bytes
+                .clone()
+                .acquire_many_owned(size as u32)
+                .await
+                .ok()?;
+            Some((count, bytes))
+        };
+        tokio::select! {
+            biased;
+            _ = self.queue.closed() => Ok(None),
+            permits = tokio::time::timeout(WORK_BUDGET, wait) => permits,
+        }
+    }
+
     pub(crate) async fn execute_client(
         &self,
         command: impl Into<Job>,
@@ -451,39 +594,37 @@ impl Engine {
         access: Access,
         client_write: ClientWrite,
     ) -> Option<Reply> {
-        let busy = || {
-            self.metrics.rejected.increment(1);
-            Some(Reply::error("TRYAGAIN Kvslate is busy"))
-        };
-        let Ok(count) = self.count.clone().try_acquire_owned() else {
-            return busy();
-        };
-        let Ok(bytes) = self.bytes.clone().try_acquire_many_owned(size as u32) else {
-            return busy();
+        let admitted = Instant::now();
+        let (count, bytes) = match self.admit(size).await {
+            Ok(permits) => permits?,
+            Err(_) => {
+                self.metrics.rejected.increment(1);
+                return Some(Reply::error(ADMISSION_TIMEOUT));
+            }
         };
         let (response, pending) = oneshot::channel();
-        match self.queue.try_send(Request {
-            admitted: Instant::now(),
-            command: command.into(),
-            client_write,
-            access,
-            response,
-            size,
-            permits: Some((count, bytes)),
-        }) {
-            Ok(()) => {
-                self.metrics.accepted.increment(1);
-                pending.await.ok()
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => busy(),
-            Err(mpsc::error::TrySendError::Closed(_)) => None,
-        }
+        self.queue
+            .try_send(Submission::single(Request {
+                admitted,
+                command: command.into(),
+                client_write,
+                access,
+                response,
+                size,
+                permits: Some(Admission::Single {
+                    _count: count,
+                    _bytes: bytes,
+                }),
+            }))
+            .ok()?;
+        self.metrics.accepted.increment(1);
+        pending.await.ok()
     }
 }
 
 async fn run(
     db: Arc<Db>,
-    mut requests: mpsc::Receiver<Request>,
+    mut requests: mpsc::Receiver<Submission>,
     maintenance: Duration,
     budget: Duration,
     metrics: Arc<EngineMetrics>,
@@ -538,13 +679,24 @@ async fn run(
     drop(startup);
     let mut maintenance_seq = 0;
     let mut retirements = HashMap::new();
+    let mut pipeline = VecDeque::new();
+    let mut pipeline_sequence = 0;
+    let no_flush = WalFlusher::default();
     let next_sweep = tokio::time::sleep(maintenance);
     tokio::pin!(next_sweep);
     loop {
-        if status.borrow().close_reason.is_some() {
-            return Err(EngineError::Closed);
+        let durable_seq = {
+            let status = status.borrow();
+            if status.close_reason.is_some() {
+                return Err(EngineError::Closed);
+            }
+            status.durable_seq
+        };
+        waiters.clean_up(Instant::now(), durable_seq);
+        if pipeline.is_empty() && pipeline_sequence != 0 {
+            flusher.request(&status, std::mem::take(&mut pipeline_sequence));
         }
-        waiters.clean_up(Instant::now(), status.borrow().durable_seq);
+        let mut grouped = false;
         let request = if let Some((ticket, sequence)) = waiters.next_ready() {
             if status.borrow().durable_seq < sequence {
                 flusher.request(&status, sequence);
@@ -571,6 +723,9 @@ async fn run(
             let Some(request) = waiters.take(ticket) else {
                 continue;
             };
+            request
+        } else if let Some(request) = pipeline.pop_front() {
+            grouped = true;
             request
         } else {
             tokio::select! {
@@ -654,7 +809,11 @@ async fn run(
                     continue;
                 }
                 request = requests.recv() => match request {
-                    Some(request) => request,
+                    Some(Submission { first, following }) => {
+                        pipeline = following;
+                        grouped = !pipeline.is_empty();
+                        first
+                    }
                     None => break,
                 },
             }
@@ -1022,11 +1181,14 @@ async fn run(
             if let Ok(slot) = read_slots.clone().try_acquire_owned() {
                 let view = PointView::capture(&db)?;
                 let sequence = view.sequence();
+                if grouped {
+                    pipeline_sequence = pipeline_sequence.max(sequence);
+                }
                 let key = key.clone();
                 let status = status.clone();
                 let metrics = metrics.clone();
                 let pubsub = pubsub.clone();
-                let flusher = flusher.clone();
+                let flusher = if grouped { &no_flush } else { &flusher }.clone();
                 metrics.snapshot_reads.increment(1);
                 publishes.spawn(async move {
                     let root = tokio::select! {
@@ -1299,17 +1461,23 @@ async fn run(
             registration,
         };
         let ordered = !result.effects.pushes.is_empty();
+        let reply_flusher = if grouped && !ordered {
+            pipeline_sequence = pipeline_sequence.max(sequence);
+            &no_flush
+        } else {
+            &flusher
+        };
         let publish = publication.publish(
             result,
-            &flusher,
+            reply_flusher,
             status.clone(),
             budget,
             metrics.clone(),
             pubsub.clone(),
         );
-        if ordered {
-            // Queue pushes in execution order after durability, even if the
-            // requester is gone. Queueing to the socket writer never waits.
+        if ordered || sequence <= durable_seq {
+            // Pushes use engine order. Replies that are already durable can
+            // use the same path without creating a publication task.
             publish.await?;
         } else {
             publishes.spawn(publish);
@@ -1367,7 +1535,7 @@ mod tests {
     use slatedb::{config::Settings, object_store::memory::InMemory};
 
     #[tokio::test]
-    async fn overload_rejects_before_execution() {
+    async fn overload_waits_for_admission() {
         let db = Arc::new(
             Db::builder("overload", Arc::new(InMemory::new()))
                 .with_settings(Settings {
@@ -1408,17 +1576,23 @@ mod tests {
         })
         .await
         .unwrap();
-        let reply = engine
-            .execute(
-                DataCommand::String(StringCommand::Set(
-                    Bytes::from_static(b"rejected"),
-                    Bytes::new(),
-                    Default::default(),
-                )),
-                1,
-            )
-            .await;
-        assert_eq!(reply, Some(Reply::error("TRYAGAIN Kvslate is busy")));
+        let waiting = engine.clone();
+        let mut waiting =
+            tokio::spawn(async move { waiting.execute(data(&["SET", "waited", "yes"]), 64).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut waiting)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !waiting.is_finished() {
+                db.flush().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(waiting.await.unwrap(), Some(Reply::Simple("OK")));
         drop(engine);
         while !worker.is_finished() {
             db.flush().await.unwrap();
@@ -1430,7 +1604,55 @@ mod tests {
         }
         let txn = Txn::begin(&db).unwrap();
         assert!(txn.get_root(b"accepted").await.unwrap().is_some());
-        assert!(txn.get_root(b"rejected").await.unwrap().is_none());
+        assert!(txn.get_root(b"waited").await.unwrap().is_some());
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_flush_can_release_sixty_four_writes() {
+        let db = Arc::new(
+            Db::builder("write-group", Arc::new(InMemory::new()))
+                .with_settings(Settings {
+                    flush_interval: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let before = db.snapshot().unwrap().seq();
+        let (engine, worker) = Engine::start(
+            db.clone(),
+            Duration::from_secs(60),
+            WORK_BUDGET,
+            &MetricsRecorderHelper::noop(),
+            EngineOptions::default(),
+        );
+        let mut writes = JoinSet::new();
+        for _ in 0..64 {
+            let engine = engine.clone();
+            writes.spawn(async move { engine.execute(data(&["INCR", "n"]), 64).await });
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while db.snapshot().unwrap().seq() < before + 64 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(writes.try_join_next().is_none());
+        db.flush().await.unwrap();
+        let mut replies = Vec::new();
+        while let Some(reply) = writes.join_next().await {
+            let Some(Reply::Integer(n)) = reply.unwrap() else {
+                panic!("expected an integer");
+            };
+            replies.push(n);
+        }
+        replies.sort_unstable();
+        assert!(replies.into_iter().eq(1..=64));
+        drop(engine);
+        worker.await.unwrap().unwrap();
         db.close().await.unwrap();
     }
 
@@ -1523,7 +1745,7 @@ mod tests {
             let (response, receive) = oneshot::channel();
             engine
                 .queue
-                .send(Request {
+                .send(Submission::single(Request {
                     admitted: Instant::now(),
                     client_write: ClientWrite::default(),
                     command: Job::Wait {
@@ -1535,11 +1757,11 @@ mod tests {
                     access: Access::default(),
                     response,
                     size: 1,
-                    permits: Some((
-                        engine.count.clone().acquire_owned().await.unwrap(),
-                        engine.bytes.clone().acquire_owned().await.unwrap(),
-                    )),
-                })
+                    permits: Some(Admission::Single {
+                        _count: engine.count.clone().acquire_owned().await.unwrap(),
+                        _bytes: engine.bytes.clone().acquire_owned().await.unwrap(),
+                    }),
+                }))
                 .await
                 .unwrap();
             receive
@@ -1651,18 +1873,18 @@ mod tests {
             drop(receiver);
             engine
                 .queue
-                .try_send(Request {
+                .try_send(Submission::single(Request {
                     admitted: Instant::now(),
                     client_write: ClientWrite::default(),
                     command,
                     access: Access::default(),
                     response,
                     size: 256,
-                    permits: Some((
-                        engine.count.clone().try_acquire_owned().unwrap(),
-                        engine.bytes.clone().try_acquire_many_owned(256).unwrap(),
-                    )),
-                })
+                    permits: Some(Admission::Single {
+                        _count: engine.count.clone().try_acquire_owned().unwrap(),
+                        _bytes: engine.bytes.clone().try_acquire_many_owned(256).unwrap(),
+                    }),
+                }))
                 .unwrap();
         };
         let publish = |payload| Action::Publish {
@@ -1842,7 +2064,7 @@ mod tests {
         let (response, pending) = oneshot::channel();
         engine
             .queue
-            .send(Request {
+            .send(Submission::single(Request {
                 admitted: Instant::now(),
                 client_write: ClientWrite::default(),
                 command: Job::Wait {
@@ -1854,11 +2076,11 @@ mod tests {
                 access: Access::default(),
                 response,
                 size: 1,
-                permits: Some((
-                    engine.count.clone().acquire_owned().await.unwrap(),
-                    engine.bytes.clone().acquire_owned().await.unwrap(),
-                )),
-            })
+                permits: Some(Admission::Single {
+                    _count: engine.count.clone().acquire_owned().await.unwrap(),
+                    _bytes: engine.bytes.clone().acquire_owned().await.unwrap(),
+                }),
+            }))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1975,18 +2197,18 @@ mod tests {
             let (response, mut reply) = oneshot::channel();
             engine
                 .queue
-                .send(Request {
+                .send(Submission::single(Request {
                     admitted: Instant::now(),
                     client_write: ClientWrite::default(),
                     command: data(args).into(),
                     access: Access::default(),
                     response,
                     size: 1,
-                    permits: Some((
-                        engine.count.clone().acquire_owned().await.unwrap(),
-                        engine.bytes.clone().acquire_owned().await.unwrap(),
-                    )),
-                })
+                    permits: Some(Admission::Single {
+                        _count: engine.count.clone().acquire_owned().await.unwrap(),
+                        _bytes: engine.bytes.clone().acquire_owned().await.unwrap(),
+                    }),
+                }))
                 .await
                 .unwrap();
             assert!(
