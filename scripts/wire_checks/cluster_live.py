@@ -10,7 +10,7 @@ from .changes import head
 from .cluster import NIL, OK, moved, slot_of, wait_for
 from .cluster_move import ClusterFixture, DEADLINE, captured_rows, seed, snapshot, status
 from .runner import Client, frame
-from .replication import PASSWORD
+from .replication import PASSWORD, wait_for as wait_replica
 
 LIVE_RETRY = (b"-", b"TRYAGAIN Cluster slot is undergoing a live transfer")
 
@@ -19,6 +19,17 @@ def cursor(client, slot):
     kind, value = client.command("CLUSTERX", "MIGRATION", slot)
     assert kind == b"*" and len(value) == 5, value
     return int(value[4][1])
+
+
+def prepare(target, slot, source):
+    def attempt():
+        reply = target.command("CLUSTERX", "IMPORT", slot, source, "LIVE", "PREPARE")
+        if reply in (LIVE_RETRY, (b"-", b"TRYAGAIN Kvslate is removing a prior slot copy")):
+            return False
+        assert reply == OK, reply
+        return True
+
+    wait_for(attempt)
 
 
 def live_move(cluster, large=False, faults=False):
@@ -31,17 +42,17 @@ def live_move(cluster, large=False, faults=False):
     old_key = tag + b"delete-me"
     assert source.command("SET", old_key, "old") == OK
     extra = []
-    if large:
+    if large or faults:
         extra = [tag + f"payload-{i}".encode() for i in range(48)]
         for part in extra:
-            assert source.command("SET", part, b"\x00\xff" * (12 * 1024)) == OK
+            size = 12 * 1024 if large else 32 * 1024
+            assert source.command("SET", part, b"\x00\xff" * size) == OK
         queries.extend(("GET", part) for part in extra)
         # A large TLS reply can reach the socket's write limit. Each prepare
         # reads a fresh image with no subsequent request on that peer connection.
-        for attempt in range(12):
+        for _ in range(12 if large else 0):
             assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
-            reply = target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE")
-            assert reply == OK, (attempt, reply)
+            prepare(target, slot, cluster.ids[0])
             assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "ABORT") == OK
     start = time.monotonic()
     assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
@@ -56,7 +67,22 @@ def live_move(cluster, large=False, faults=False):
         source = cluster.clients[0]
         cluster.gates[0].resume()
         assert status(source, slot) == (b"copying", token, 2)
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+    if faults:
+        wait_replica(source, cluster.clients[3])
+        with cluster.gates[0].lock:
+            cluster.gates[0].bytes_left = 650 * 1024
+        assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE")[0] == b"-"
+        assert status(target, slot) == (b"receiving", token, 2)
+        assert target.command("DBSIZE") == (b":", 0)
+        wait_replica(target, cluster.clients[4])
+        assert cluster.clients[4].command("DBSIZE") == (b":", 0)
+        cluster.restart(0)
+        cluster.restart(1)
+        source, target = cluster.clients[:2]
+        assert source.command("GET", key) == (b"$", b"2")
+        assert status(target, slot) == (b"receiving", token, 2)
+        cluster.gates[0].resume()
+    prepare(target, slot, cluster.ids[0])
     assert status(target, slot) == (b"catching-up", token, 2)
     assert target.command("GET", key) == moved(slot, cluster.addresses[0])
     assert target.command("SCAN", 0) == (b"*", [(b"$", b"0"), (b"*", [])])
@@ -79,10 +105,14 @@ def live_move(cluster, large=False, faults=False):
     assert source.command("ZREM", tag + b"sorted", "y") == (b":", 1)
     assert source.command("JSON.SET", tag + b"json", "$.a", "[2,3,4]") == OK
     if faults:
+        cluster.gates[0].cut()
+        assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE")[0] == b"-"
+        cluster.restart(0)
         cluster.restart(1)
-        target = cluster.clients[1]
+        source, target = cluster.clients[:2]
         assert cursor(target, slot) == before_catch
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+        cluster.gates[0].resume()
+    prepare(target, slot, cluster.ids[0])
     catch_end = cursor(target, slot)
     assert catch_end >= before_catch + 11, (before_catch, catch_end)
 
@@ -143,6 +173,11 @@ def live_move(cluster, large=False, faults=False):
     cluster.publish([slot], 2)
     assert observer.command("GET", key) == moved(slot, cluster.addresses[1])
     if faults:
+        new_replica = cluster.clients[4]
+        wait_replica(target, new_replica)
+        assert new_replica.command("READONLY") == OK
+        assert snapshot(new_replica, queries) == values
+        assert cluster.clients[3].command("GET", key) == moved(slot, cluster.addresses[1])
         cluster.restart(1)
         assert snapshot(cluster.clients[1], queries) == values
         print("live cluster: durable phase recovery and exact row comparison")
@@ -158,36 +193,82 @@ def abort_and_restart(cluster):
     key = b"{b}counter"
     slot = slot_of(source, key)
     assert source.command("SET", key, 0) == OK
+    draft = b"{b}draft"
+    for begin in range(0, 1500, 300):
+        pairs = [item for field in range(begin, begin + 300) for item in (f"f{field:04d}", "draft")]
+        assert source.command("HSET", draft, *pairs) == (b":", 300)
     assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+    prepare(target, slot, cluster.ids[0])
     assert source.command("INCR", key) == (b":", 1)
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "ABORT") == OK
     assert target.command("CLUSTERX", "MIGRATION", slot) == NIL
     assert source.command("CLUSTERX", "MIGRATION", slot) == NIL
+    assert source.command("HDEL", draft, "f1499") == (b":", 1)
     assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+    prepare(target, slot, cluster.ids[0])
     start = cursor(target, slot)
     for value in range(2, 4103):
         source.sock.sendall(frame("INCR", key))
         assert source.reply() == (b":", value)
     assert head(source)[1] > start + 4096
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == (
+        b"-", b"ERR live slot change history expired; transfer aborted",
+    )
+    assert source.command("CLUSTERX", "MIGRATION", slot) == NIL
+    assert target.command("CLUSTERX", "MIGRATION", slot) == NIL
+    assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
+    prepare(target, slot, cluster.ids[0])
     assert cursor(target, slot) == head(source)[1]
     assert source.command("INCR", key) == (b":", 4103)
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE") == OK
     assert target.command("INCR", key) == (b":", 4104)
+    assert target.command("HGET", draft, "f1499") == NIL
+    assert target.command("HLEN", draft) == (b":", 1499)
     print("live cluster: operator abort, capture eviction, and snapshot restart")
+
+
+def split_change_record(cluster):
+    source, target = cluster.clients[:2]
+    slot = slot_of(source, "{b}")
+    keys = [b"{b}" + b"\0" * 400_000, b"{b}another"]
+    values = [b"long key", b"another key"]
+    assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
+    prepare(target, slot, cluster.ids[0])
+    first = cursor(target, slot)
+    # Escaping doubles the first physical key, so this one legal request
+    # produces a capture record that needs multiple catch-up parts.
+    pairs = [item for pair in zip(keys, values) for item in pair]
+    reply = source.command("MSET", *pairs)
+    assert reply == OK, reply
+    final = head(source)[1]
+    assert final == first + 1
+    prepare(target, slot, cluster.ids[0])
+    assert cursor(target, slot) == first
+    assert target.command("DBSIZE") == (b":", 0)
+    cluster.restart(0)
+    cluster.restart(1)
+    source, target = cluster.clients[:2]
+    assert cursor(target, slot) == first
+    prepare(target, slot, cluster.ids[0])
+    assert cursor(target, slot) == final
+    assert target.command("DBSIZE") == (b":", 0)
+    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE") == OK
+    for key, value in zip(keys, values):
+        assert target.command("GET", key) == (b"$", value)
+    print("live cluster: split a single capture record and resumed from the saved effect")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--faults", action="store_true")
     args = parser.parse_args()
-    for case in (("faults", "abort") if args.faults else ("small", "large")):
+    for case in (("faults", "abort") if args.faults else ("small", "large", "split")):
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
             cluster = ClusterFixture(stack, Path(root), partitions=case == "faults")
             if case == "abort":
                 abort_and_restart(cluster)
+            elif case == "split":
+                split_change_record(cluster)
             else:
                 live_move(cluster, large=case == "large", faults=case == "faults")
 

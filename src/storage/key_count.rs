@@ -290,7 +290,36 @@ impl Txn {
             Some(summary) => summary,
             None => self.start_key_build(epoch, None, false).await?,
         };
-        Ok(summary.count_ready().then_some(summary.count))
+        if summary.count_ready() {
+            Ok(Some(self.visible_count(summary.count).await?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn visible_count(&self, mut count: Count) -> Result<Count, StorageError> {
+        if self.slot_index {
+            for hidden in self.hidden_slots().await? {
+                count.keys -= hidden.counts.keys;
+                count.expires -= hidden.counts.expires;
+            }
+        }
+        Ok(count)
+    }
+
+    pub(crate) async fn slot_visibility_has_no_keys(
+        &self,
+        epoch: u64,
+        hidden: &[super::HiddenSlot],
+    ) -> Result<bool, StorageError> {
+        if hidden.is_empty() {
+            return Ok(false);
+        }
+        let hidden_count = hidden.iter().map(|slot| slot.counts.keys).sum::<i64>();
+        Ok(self
+            .load_summary(epoch)
+            .await?
+            .is_some_and(|summary| summary.count_ready() && summary.count.keys == hidden_count))
     }
 
     pub(super) async fn sample_index_exists(&self, epoch: u64) -> Result<bool, StorageError> {
@@ -314,7 +343,7 @@ impl Txn {
             let epoch = self.resolve_epoch(id).await?;
             match self.load_summary(epoch).await? {
                 Some(summary) if summary.count_ready() => {
-                    let Count { keys, expires } = summary.count;
+                    let Count { keys, expires } = self.visible_count(summary.count).await?;
                     if keys != 0 {
                         let _ = writeln!(
                             text,

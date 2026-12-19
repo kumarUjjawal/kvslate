@@ -48,7 +48,12 @@ If cluster mode and replication are off, `CLUSTER`, `ASKING`, `READONLY`, and `R
 - A primary accepts ownership changes for its own slots only through a durable transfer.
 - A higher version can add replicas.
 
-Slot enumeration can examine a maximum of 4,096 index rows and 2 MiB of encoded index data. If slot enumeration cannot finish in these limits, it returns an error. These commands check the deadline on each slot entry.
+Slot enumeration uses a read snapshot.
+`CLUSTER COUNTKEYSINSLOT` scans the slot index and uses the command time to check each key deadline.
+Its time increases with the number of index rows in the slot.
+The scan uses a read worker and has the standard command time limit.
+`CLUSTER GETKEYSINSLOT` stops when it has the requested number of live keys, when the reply reaches 2 MiB, or when the index ends.
+If the reply limit comes first, it returns the keys that fit.
 
 ## Client routing
 
@@ -99,19 +104,52 @@ Do only one transfer at a time. Finish one transfer before you start the next tr
 4. Send the updated slot map and the next version to the remaining nodes with `CLUSTERX SETNODES`.
 5. Before you direct replica reads to the changed shard, use `WAIT` to make sure that the replicas caught up.
 
-After step 2, the source verifies the image size and durably fences writes to the slot. The source can still serve reads from the slot. Other slots continue to serve writes.
+After step 2, the source durably fences writes to the slot. The source can still serve reads from the slot. Other slots continue to serve writes.
 
-After step 3, the target pulls the image through authenticated TLS and stages the image durably. The source verifies the staged image, removes its local keys, and redirects to the target. The target activates the slot in one commit. Clients can receive `TRYAGAIN` during the transfer.
+After step 3, the target pulls consecutive parts of the fenced image through authenticated TLS.
+Each part can contain a maximum of 512 rows and 4 MiB of data.
+The target saves the rows and the copy position in the same commit.
+The target hides all staged keys until activation.
 
-If a transfer stops, send the same commands again with the same node IDs.
+If the target has the complete image, the source changes the slot owner and hides its local keys in one commit.
+The target makes its keys visible and activates the slot in one commit.
+The source removes its hidden keys in the background.
+Clients can receive `TRYAGAIN` during the handoff.
+
+If a connection or node stops, send the same commands again with the same node IDs.
+The transfer continues from the last part that the target saved.
+
+If the source has not released the slot, send `CLUSTERX IMPORT slot source-id ABORT` to the target to cancel.
+If no part has reached the target, get the transfer ID from `CLUSTERX MIGRATION slot` and send `CLUSTERX ABORT slot transfer-id` to the source.
+The source keeps ownership and the target removes any hidden keys in the background.
 
 To see the state of a transfer, send `CLUSTERX MIGRATION slot` to one of the two primaries. The reply shows the durable phase, the transfer ID, the version, and the recorded capture position.
 
+To copy one part at a time, send `CLUSTERX IMPORT slot source-id STEP` to the target.
+If more parts are necessary, the reply is `CONTINUE`.
+Send the same command again, on the same or a new connection.
+After the last part and activation, the reply is `OK`.
+
+To see durable copy progress, send `CLUSTERX MIGRATION slot PROGRESS` to either primary.
+The reply contains the phase, the number of parts, and the number of hidden keys on the target.
+The source counts parts that it has prepared for the target.
+The target counts parts that it has saved.
+If a count is unavailable, the reply contains a null in that position.
+
 To stop after the image is staged, send `CLUSTERX IMPORT slot source-id PREPARE`. To release and activate the slot, send the command again without `PREPARE`.
 
-Kvslate accepts an image of a maximum of 4,096 rows and less than 2 MiB. A separate limit applies to encoded child keys. Kvslate refuses the transfer of the last slot of a primary. Each slot supports a single transfer. A prefix records a maximum of 64 slot transfers.
+Kvslate refuses the transfer of the last slot of a primary.
+Each slot supports a single completed transfer.
+A prefix records a maximum of 64 slot transfers.
 
-Writes to the slot pause for the full copy. During the copy, the source pauses physical expiry cleanup. Reads continue to enforce deadlines.
+Before you start a new offline transfer, update both primaries and their replicas to a version that supports storage format 23.
+If a peer cannot read the new protocol, the transfer returns an error.
+An updated node can open stores with earlier formats and finish a previously staged transfer.
+
+Writes to the slot pause for the full copy.
+During the copy, the source pauses physical expiry cleanup.
+A node that has hidden slot keys pauses physical expiry cleanup until it activates or removes these keys.
+Reads continue to enforce deadlines.
 
 ## Live slot transfer
 
@@ -126,13 +164,28 @@ To pause writes for the full copy, use the offline slot transfer.
 
 After step 2, the target copies a durable snapshot, catches up, and requests a final fence. Before the target activates the slot, the source stops writes to the slot. Clients can receive `TRYAGAIN` during the handoff. Then the source redirects with `MOVED`.
 
-To copy or catch up without a request for the final fence, send `IMPORT slot source-id LIVE PREPARE`. If history is not available, the target takes a fresh snapshot.
+To copy or catch up without a request for the final fence, send `CLUSTERX IMPORT slot source-id LIVE PREPARE`.
+To copy or apply one part at a time, send `CLUSTERX IMPORT slot source-id LIVE STEP`.
+If more work is necessary, the reply is `CONTINUE`.
+After activation, the reply is `OK`.
 
-The offline transfer and the live transfer have the same limits for the image size. A live catch-up round reads a maximum of 64 change records. The final fence allows a maximum of eight change records. If the target cannot converge, it stops and aborts after four rounds.
+The live and offline copies use the same part limits.
+A node keeps a checkpoint for the live copy so that the copy can continue after a restart.
+The checkpoint expires after 30 minutes.
+If the checkpoint is in progress, a step can return `CONTINUE` before the target saves its first part.
+The target reads and saves consecutive change parts until it catches up.
+If the tail does not fit the fence budget, the source continues to serve writes and the target catches up again.
+If the change history or checkpoint is no longer available, the transfer aborts and the source keeps the slot.
+Start a new transfer to take a fresh checkpoint.
+If a catch-up request uses its work budget, send the same import command again to continue.
 
-If a live transfer stops, send `IMPORT slot source-id LIVE` again.
+If a live transfer stops, send the import command again.
+To cancel before the source releases the slot, send `CLUSTERX IMPORT slot source-id LIVE ABORT` to the target.
+If the target has no staged copy, get the transfer ID from `CLUSTERX MIGRATION slot`.
+Then send `CLUSTERX ABORT slot transfer-id` to the source.
+If the target still has rows from a cancelled copy, wait for it to remove the rows before you start a new copy.
 
-To cancel a transfer before the source releases the slot, send `IMPORT slot source-id LIVE ABORT` to the target. If the target has no staged copy, get the transfer ID from `CLUSTERX MIGRATION slot`. Then send `CLUSTERX ABORT slot transfer-id` to the source.
+Before you start a chunked live transfer, update both primaries and their replicas to a version that supports storage format 24.
 
 ## Recovery
 

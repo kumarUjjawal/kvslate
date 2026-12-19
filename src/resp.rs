@@ -35,7 +35,7 @@ pub(crate) enum Reply {
     RawNull,
     ScoredArray(Vec<(Reply, f64)>),
     Map(Vec<(Reply, Reply)>),
-    EncodedCollection(Bytes),
+    Encoded(Bytes),
 }
 
 impl Reply {
@@ -79,7 +79,7 @@ impl Reply {
                     .map(|(k, v)| k.encoded_upper_bound() + v.encoded_upper_bound())
                     .sum::<usize>()
             }
-            Self::EncodedCollection(encoded) => encoded.len(),
+            Self::Encoded(encoded) => encoded.len(),
         }
     }
 
@@ -159,7 +159,7 @@ impl Reply {
                 }
             }
             Self::Silent => {}
-            Self::EncodedCollection(encoded) => out.extend_from_slice(encoded),
+            Self::Encoded(encoded) => out.extend_from_slice(encoded),
             Self::Array(items) | Self::Push(items) => {
                 let tag = if matches!(self, Self::Push(_)) && protocol == Protocol::Resp3 {
                     b'>'

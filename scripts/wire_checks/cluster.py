@@ -217,6 +217,32 @@ def slot_contract(client, peer_address):
     assert client.command("GET", "{bar}other") == NIL
 
 
+def large_slot_contract(client):
+    keys = [f"{{b}}scan:{index:05d}".encode() for index in range(4200)]
+    slot = slot_of(client, keys[0])
+    for first in range(0, len(keys), 400):
+        batch = [item for key in keys[first:first + 400] for item in (key, b"value")]
+        assert client.command("MSET", *batch) == OK
+    count = client.command("CLUSTER", "COUNTKEYSINSLOT", slot)
+    assert count == (b":", len(keys)), count
+    assert client.command("CLUSTER", "GETKEYSINSLOT", slot, 4098) == (
+        b"*", [(b"$", key) for key in keys[:4098]],
+    )
+    for first in range(0, len(keys), 400):
+        assert client.command("DEL", *keys[first:first + 400]) == (b":", min(400, len(keys) - first))
+    assert client.command("CLUSTER", "COUNTKEYSINSLOT", slot) == (b":", 0)
+
+    keys = [b"{b}" + bytes([65 + index]) * 450_000 for index in range(5)]
+    for key in keys:
+        assert client.command("SET", key, b"value") == OK
+    assert client.command("CLUSTER", "COUNTKEYSINSLOT", slot) == (b":", 5)
+    assert client.command("CLUSTER", "GETKEYSINSLOT", slot, 5) == (
+        b"*", [(b"$", key) for key in keys[:4]],
+    )
+    for key in keys:
+        assert client.command("DEL", key) == (b":", 1)
+
+
 def redis_pin():
     command = (
         "redis-server", "--cluster-enabled", "yes", "--save", "", "--appendonly", "no",
@@ -362,6 +388,7 @@ def local_wire():
         a, b, c = clients
         discovery(a, NODE_IDS, addresses, LOCAL_RANGES, 0, epoch=1)
         slot_contract(a, addresses[2])
+        large_slot_contract(a)
         cross_slot_families(a)
         tag, metadata = a.command("COMMAND", "INFO", "spublish", "cluster", "ft.search")
         assert tag == b"*"

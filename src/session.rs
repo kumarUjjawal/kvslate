@@ -1002,8 +1002,7 @@ impl Session {
                     Data(command) => {
                         let client_write = self.client_write(writes);
                         if let Some(pipeline) = pipeline {
-                            pipeline.push(command, size, access, client_write);
-                            Reply::Silent
+                            pipeline.push(command, size, access, client_write)
                         } else {
                             engine
                                 .execute_client(command, size, access, client_write)
@@ -1092,30 +1091,24 @@ impl Session {
             Ok(CommandMode::Manage(request)) if self.is_operator() => {
                 engine.execute(Job::Cluster(request), size).await
             }
-            Ok(CommandMode::Import {
-                slot,
-                source,
-                prepare_only,
-            }) if self.is_operator() => {
+            Ok(CommandMode::Import { slot, source, mode }) if self.is_operator() => {
                 engine
                     .cluster
                     .as_ref()?
-                    .import(engine, slot, source, prepare_only)
+                    .import(engine, slot, source, mode)
                     .await
+            }
+            Ok(CommandMode::FetchChunk(request)) if self.is_operator() => {
+                engine.cluster.as_ref()?.fetch_chunk(engine, request).await
             }
             Ok(CommandMode::LiveRead(request)) if self.is_operator() => {
                 Some(engine.cluster.as_ref()?.live_read(request).await)
             }
-            Ok(CommandMode::LiveImport {
-                slot,
-                source,
-                prepare_only,
-                abort,
-            }) if self.is_operator() => {
+            Ok(CommandMode::LiveImport { slot, source, mode }) if self.is_operator() => {
                 engine
                     .cluster
                     .as_ref()?
-                    .live_import(engine, slot, source, prepare_only, abort)
+                    .live_import(engine, slot, source, mode)
                     .await
             }
             Ok(CommandMode::Release { slot, id }) if self.is_operator() => {
@@ -1129,6 +1122,7 @@ impl Session {
                 CommandMode::Manage(_)
                 | CommandMode::Import { .. }
                 | CommandMode::Release { .. }
+                | CommandMode::FetchChunk(_)
                 | CommandMode::LiveRead(_)
                 | CommandMode::LiveImport { .. },
             ) => Some(operator_required()),

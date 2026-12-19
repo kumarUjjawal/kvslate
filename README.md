@@ -35,7 +35,13 @@ A live transfer keeps the source writable during the copy.
 
 ## Status
 
-Kvslate is a preview. The project supports the `main` branch.
+Kvslate is a preview. The project supports the `main` branch and the latest release.
+The [changelog](CHANGELOG.md) lists the changes of each release.
+
+- Version numbers obey Semantic Versioning. Before version 1.0, a new minor version can have incompatible changes.
+- The Rust library items of the crate are internal. They have no stability guarantee.
+- A new release can change the storage format. After a store opens with the new format, an older release cannot open it.
+- With local storage, Kvslate does not synchronize files to the disk. A reply means that the data survives a failure of the server process. The data can be lost if the host loses power.
 The [security policy](SECURITY.md) tells you how to report a vulnerability.
 
 ## Quick start
@@ -45,6 +51,13 @@ The [security policy](SECURITY.md) tells you how to report a vulnerability.
 
    ```sh
    cargo run --locked --bin kvslated
+   ```
+
+   As an alternative, install the released programs and start the server.
+
+   ```sh
+   cargo install kvslate --locked
+   kvslated
    ```
 
 3. Wait for `READY`.

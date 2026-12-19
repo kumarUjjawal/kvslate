@@ -28,7 +28,7 @@ use waiters::{CHECK_INTERVAL, Waiters};
 
 pub(crate) const WORK_BUDGET: Duration = Duration::from_secs(10);
 const WORK_COUNT: usize = 64;
-const PIPELINE_COMMANDS: usize = 64;
+const PIPELINE_COMMANDS: usize = 128;
 const ADMISSION_TIMEOUT: &str = "TRYAGAIN Kvslate admission deadline exceeded";
 const MAX_TRACKED_RETIREMENTS: usize = 4096;
 const WORK_BYTES: usize = 8 * 1024 * 1024;
@@ -282,8 +282,10 @@ impl Submission {
 }
 
 pub(crate) struct Pipeline {
-    admission: Arc<PipelineAdmission>,
+    admission: Option<Arc<PipelineAdmission>>,
+    deadline: tokio::time::Instant,
     requests: VecDeque<Request>,
+    rejected: u64,
     size: usize,
     pub(crate) pending: Option<oneshot::Receiver<Reply>>,
 }
@@ -295,7 +297,11 @@ impl Pipeline {
         size: usize,
         access: Access,
         client_write: ClientWrite,
-    ) {
+    ) -> Reply {
+        let Some(admission) = &self.admission else {
+            self.rejected += 1;
+            return Reply::error(ADMISSION_TIMEOUT);
+        };
         let (response, pending) = oneshot::channel();
         self.requests.push_back(Request {
             admitted: Instant::now(),
@@ -305,17 +311,21 @@ impl Pipeline {
             response,
             size,
             permits: Some(Admission::Pipeline {
-                _admission: self.admission.clone(),
+                _admission: admission.clone(),
             }),
         });
         self.pending = Some(pending);
+        Reply::Silent
     }
 
     pub(crate) async fn submit(&mut self, engine: &Engine) -> Option<()> {
+        if self.rejected != 0 {
+            engine.metrics.rejected.increment(self.rejected);
+        }
         if let Some(first) = self.requests.pop_front() {
             let count = 1 + self.requests.len();
-            match engine.admit(self.size).await {
-                Ok(Some(permits)) => self.admission.permits.set(permits).ok()?,
+            match engine.admit(self.size, Some(self.deadline)).await {
+                Ok(Some(permits)) => self.admission.as_ref()?.permits.set(permits).ok()?,
                 Ok(None) => return None,
                 Err(_) => {
                     engine.metrics.rejected.increment(count as u64);
@@ -403,6 +413,17 @@ impl WalFlusher {
             wake.notify_one();
         }
     }
+}
+
+async fn read_point(
+    view: PointView,
+    epoch: u64,
+    key: &[u8],
+    now: i64,
+) -> Result<(Effects, u64, u64), StorageError> {
+    let root = view.load_live(epoch, key, now).await?;
+    let reply = crate::strings::string_reply(root, true);
+    Ok((reply.into(), view.sequence(), 0))
 }
 
 impl Publication {
@@ -544,19 +565,40 @@ impl Engine {
         Some((count, bytes))
     }
 
-    pub(crate) fn try_pipeline(&self, commands: usize, size: usize) -> Option<Pipeline> {
-        // Reserve the reply capacity before parsing the group for admission.
-        let commands_permit = self
+    pub(crate) async fn pipeline(&self, commands: usize, size: usize) -> Option<Pipeline> {
+        let deadline = tokio::time::Instant::now() + WORK_BUDGET;
+        let permit = if let Ok(permit) = self
             .pipeline_commands
             .clone()
             .try_acquire_many_owned(commands as u32)
-            .ok()?;
+        {
+            Some(permit)
+        } else {
+            let acquire = self
+                .pipeline_commands
+                .clone()
+                .acquire_many_owned(commands as u32);
+            tokio::select! {
+                biased;
+                _ = self.queue.closed() => return None,
+                result = tokio::time::timeout_at(deadline, acquire) => match result {
+                    Ok(Ok(permit)) => Some(permit),
+                    Ok(Err(_)) => return None,
+                    Err(_) => None,
+                },
+            }
+        };
+        let requests = VecDeque::with_capacity(if permit.is_some() { commands } else { 0 });
         Some(Pipeline {
-            admission: Arc::new(PipelineAdmission {
-                permits: OnceLock::new(),
-                _commands: commands_permit,
+            admission: permit.map(|permit| {
+                Arc::new(PipelineAdmission {
+                    permits: OnceLock::new(),
+                    _commands: permit,
+                })
             }),
-            requests: VecDeque::with_capacity(commands),
+            deadline,
+            requests,
+            rejected: 0,
             size,
             pending: None,
         })
@@ -565,11 +607,13 @@ impl Engine {
     async fn admit(
         &self,
         size: usize,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>, tokio::time::error::Elapsed>
     {
         if let Some(permits) = self.try_admit(size) {
             return Ok(Some(permits));
         }
+        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + WORK_BUDGET);
         let wait = async {
             let count = self.count.clone().acquire_owned().await.ok()?;
             let bytes = self
@@ -583,7 +627,7 @@ impl Engine {
         tokio::select! {
             biased;
             _ = self.queue.closed() => Ok(None),
-            permits = tokio::time::timeout(WORK_BUDGET, wait) => permits,
+            permits = tokio::time::timeout_at(deadline, wait) => permits,
         }
     }
 
@@ -595,7 +639,7 @@ impl Engine {
         client_write: ClientWrite,
     ) -> Option<Reply> {
         let admitted = Instant::now();
-        let (count, bytes) = match self.admit(size).await {
+        let (count, bytes) = match self.admit(size, None).await {
             Ok(permits) => permits?,
             Err(_) => {
                 self.metrics.rejected.increment(1);
@@ -752,11 +796,16 @@ async fn run(
                             if capture.initialized || replication.is_some() {
                                 txn.trim_capture(now, replication.is_some()).await?;
                             }
-                            let expiry = if cluster.as_ref().is_some_and(|cluster| cluster.expiry_paused()) {
+                            let expiry = if cluster.as_ref().is_some_and(|cluster| cluster.expiry_paused())
+                                || cluster.is_some() && !txn.hidden_slots().await?.is_empty()
+                            {
                                 Default::default()
                             } else {
                                 txn.sweep_expired(now, 32).await?
                             };
+                            if cluster.is_some() {
+                                txn.reclaim_hidden_slot().await?;
+                            }
                             let reclaim = txn.reclaim_page(64).await?;
                             if !txn.advance_key_count().await?
                                 && let Some(scope) = key_count_scopes.pop_front()
@@ -859,7 +908,10 @@ async fn run(
             let _ = response.send(reply);
             continue;
         }
-        if let Job::Cluster(request) = command {
+        use crate::command::cluster::Request as ClusterRequest;
+        if !matches!(command, Job::Cluster(ClusterRequest::SlotKeys { .. }))
+            && let Job::Cluster(request) = command
+        {
             key_counts.clear();
             use crate::cluster::transfer::Request as Transfer;
             let wakes = matches!(
@@ -953,6 +1005,15 @@ async fn run(
                 let _ = response.send(reply);
                 continue;
             }
+            if !cluster.writable()
+                && Txn::begin_read_only(&db)?
+                    .hidden_slot(route.slot)
+                    .await?
+                    .is_some()
+            {
+                let _ = response.send(crate::cluster::transfer::retry());
+                continue;
+            }
             sealed = cluster.sealed(route.slot);
         }
         if client_write.writes && cluster.as_ref().is_some_and(|cluster| !cluster.writable()) {
@@ -1006,8 +1067,14 @@ async fn run(
             response,
             permits,
         };
-        if let Job::Keys(pattern) = command {
-            let txn = Txn::begin_read_only(&db)?;
+        if matches!(
+            command,
+            Job::Keys(_) | Job::Cluster(ClusterRequest::SlotKeys { .. })
+        ) {
+            let mut txn = Txn::begin_read_only(&db)?;
+            if cluster.is_some() {
+                txn.enable_slot_index();
+            }
             let sequence = txn.snapshot_seq();
             // One in-flight command per connection bounds the snapshot queue.
             drop(publication.permits.take());
@@ -1017,21 +1084,34 @@ async fn run(
             let flusher = flusher.clone();
             let slots = key_scan_slots.clone();
             publishes.spawn(async move {
+                let timeout = if matches!(command, Job::Keys(_)) {
+                    "ERR Kvslate KEYS exceeds its time limit"
+                } else {
+                    "ERR Kvslate slot scan exceeds its time limit"
+                };
                 let read = async {
-                    if (access.revision.is_some() && access.image != image)
-                        || !access.authorized(&txn).await?
-                    {
-                        return Ok(keyspace::revoked_token());
+                    match command {
+                        Job::Keys(pattern) => {
+                            if (access.revision.is_some() && access.image != image)
+                                || !access.authorized(&txn).await?
+                            {
+                                return Ok(keyspace::revoked_token());
+                            }
+                            txn.set_epoch(txn.resolve_epoch(access.namespace).await?);
+                            crate::scan::keys(&txn, &pattern, now, &slots).await
+                        }
+                        Job::Cluster(ClusterRequest::SlotKeys { slot, count }) => {
+                            txn.slot_keys(slot, count, now, &slots).await
+                        }
+                        _ => unreachable!(),
                     }
-                    txn.set_epoch(txn.resolve_epoch(access.namespace).await?);
-                    crate::scan::keys(&txn, &pattern, now, &slots).await
                 };
                 let reply = tokio::select! {
                     biased;
                     _ = publication.response.closed() => return Ok(()),
                     result = tokio::time::timeout_at((started + budget).into(), read) => match result {
                         Ok(reply) => reply?,
-                        Err(_) => Reply::error("ERR Kvslate KEYS exceeds its time limit"),
+                        Err(_) => Reply::error(timeout),
                     },
                 };
                 drop(txn);
@@ -1130,7 +1210,7 @@ async fn run(
                         let mut encoded = Vec::with_capacity(bound);
                         reply.encode(&mut encoded, protocol);
                         debug_assert!(encoded.len() <= bound);
-                        Reply::EncodedCollection(Bytes::from_owner(CollectionBuffer {
+                        Reply::Encoded(Bytes::from_owner(CollectionBuffer {
                             encoded,
                             _slot: slot,
                         }))
@@ -1191,18 +1271,18 @@ async fn run(
                 let flusher = if grouped { &no_flush } else { &flusher }.clone();
                 metrics.snapshot_reads.increment(1);
                 publishes.spawn(async move {
-                    let root = tokio::select! {
+                    let read = read_point(view, default_epoch, &key, now);
+                    let (effects, sequence, ttl_rewrite_bytes) = tokio::select! {
                         biased;
                         _ = publication.response.closed() => return Ok(()),
-                        result = tokio::time::timeout_at((started + budget).into(), view.load_live(default_epoch, &key, now)) =>
+                        result = tokio::time::timeout_at((started + budget).into(), read) =>
                             result.map_err(|_| EngineError::ExecutionTimeout)??,
                     };
-                    drop(view);
                     drop(slot);
                     let result = Applied {
-                        effects: crate::strings::string_reply(root, true).into(),
+                        effects,
                         sequence,
-                        ttl_rewrite_bytes: 0,
+                        ttl_rewrite_bytes,
                         registration: None,
                     };
                     publication
@@ -1225,6 +1305,11 @@ async fn run(
         let mut parked = None;
         let mut checkpoint = false;
         let result = tokio::time::timeout(budget, async {
+            if let Job::Data(DataCommand::String(StringCommand::Get(key))) = &command
+                && access == Access::default()
+            {
+                return read_point(PointView::capture(&db)?, default_epoch, key, now).await;
+            }
             let mut txn = if sealed
                 || replication
                     .as_ref()
@@ -1553,6 +1638,22 @@ mod tests {
             &MetricsRecorderHelper::noop(),
             EngineOptions::default(),
         );
+        {
+            let reserved = engine.pipeline(PIPELINE_COMMANDS, 1).await.unwrap();
+            let next = engine.pipeline(2, 1);
+            tokio::pin!(next);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut next)
+                    .await
+                    .is_err()
+            );
+            drop(reserved);
+            let admitted = tokio::time::timeout(Duration::from_secs(1), next)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(admitted.admission.is_some());
+        }
         let mut calls = JoinSet::new();
         for _ in 0..8 {
             let engine = engine.clone();

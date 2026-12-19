@@ -31,7 +31,16 @@ pub async fn configure_cluster(
     db: &Arc<Db>,
     enabled: bool,
 ) -> Result<Option<Arc<Cluster>>, Box<dyn std::error::Error + Send + Sync>> {
-    Cluster::open(db, enabled).await
+    Cluster::open(db, enabled, None).await
+}
+
+pub async fn configure_cluster_with_store(
+    db: &Arc<Db>,
+    enabled: bool,
+    path: slatedb::object_store::path::Path,
+    store: Arc<dyn slatedb::object_store::ObjectStore>,
+) -> Result<Option<Arc<Cluster>>, Box<dyn std::error::Error + Send + Sync>> {
+    Cluster::open(db, enabled, Some((path, store))).await
 }
 
 pub async fn configure_replication(
@@ -388,7 +397,6 @@ async fn connection(
     let mut input = BytesMut::new();
     let mut chunk = [0; 8192];
     let mut lookahead = VecDeque::new();
-    let mut pipeline_fallback = 0;
     while drain.borrow().is_none() {
         let (args, size) = match next_frame(&mut decoder, &mut input, &mut lookahead) {
             Ok(Some(frame)) => frame,
@@ -504,9 +512,7 @@ async fn connection(
                 input.extend_from_slice(&chunk[..count]);
             }
         }
-        if pipeline_fallback != 0 {
-            pipeline_fallback -= 1;
-        } else if (!input.is_empty() || !lookahead.is_empty())
+        if (!input.is_empty() || !lookahead.is_empty())
             && pipeline_command(&args[0])
             && session.can_pipeline()
         {
@@ -527,12 +533,13 @@ async fn connection(
                     None => break,
                 }
             }
-            if !frames.is_empty()
-                && let Some(mut pipeline) = engine.try_pipeline(1 + frames.len(), bytes)
-            {
+            if !frames.is_empty() {
+                let started = std::time::Instant::now();
+                let Some(mut pipeline) = engine.pipeline(1 + frames.len(), bytes).await else {
+                    return Ok(());
+                };
                 let mut replies = Vec::with_capacity(1 + frames.len());
                 for (args, size) in std::iter::once((args, size)).chain(frames) {
-                    let started = std::time::Instant::now();
                     let Some((reply, _)) = session
                         .handle(args, size, &engine, Some(&mut pipeline))
                         .await
@@ -577,10 +584,6 @@ async fn connection(
                     .output_bytes
                     .fetch_add(written as u64, Relaxed);
                 continue;
-            }
-            pipeline_fallback = frames.len();
-            for frame in frames.into_iter().rev() {
-                lookahead.push_front(Ok(frame));
             }
         }
         let started = std::time::Instant::now();
@@ -672,7 +675,7 @@ async fn write_reply(
     protocol: Protocol,
     budget: Duration,
 ) -> io::Result<usize> {
-    if let Reply::EncodedCollection(encoded) = reply {
+    if let Reply::Encoded(encoded) = reply {
         return write_bytes(out, encoded, budget).await;
     }
     write_replies(out, std::slice::from_ref(reply), protocol, budget).await

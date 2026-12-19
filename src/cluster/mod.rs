@@ -1,6 +1,7 @@
 pub(crate) mod live;
 mod topology;
 pub(crate) use live::FORMAT_ID as LIVE_TRANSFER_FORMAT_ID;
+pub(crate) use transfer::LIVE_CHUNKS_FORMAT_ID;
 pub(crate) mod transfer;
 pub(crate) use transfer::FORMAT_ID as TRANSFER_FORMAT_ID;
 
@@ -37,7 +38,9 @@ pub struct Cluster {
     db: Weak<Db>,
     state: RwLock<State>,
     importing: tokio::sync::Mutex<()>,
-    live_export: tokio::sync::Mutex<()>,
+    live_export: Arc<tokio::sync::Mutex<Option<transfer::CheckpointWork>>>,
+    checkpoint_store: Option<transfer::CheckpointStore>,
+    chunk_replies: Arc<tokio::sync::Semaphore>,
 }
 
 pub(crate) struct ShardBinding {
@@ -97,6 +100,7 @@ impl Cluster {
     pub(crate) async fn open(
         db: &Arc<Db>,
         enabled: bool,
+        checkpoint_store: Option<transfer::CheckpointStore>,
     ) -> Result<Option<Arc<Self>>, crate::operations::Error> {
         let txn = Txn::begin(db)?;
         let format = txn.raw().get(FORMAT).await?.ok_or(StorageError::Format)?;
@@ -116,13 +120,12 @@ impl Cluster {
                 .ok_or(StorageError::Format)?;
             let state: State = serde_json::from_slice(&row).map_err(|_| StorageError::Format)?;
             if !state.transfer_state_valid()
-                || state
-                    .moves
-                    .values()
-                    .any(|transfer| transfer.phase == transfer::Phase::Prepared)
-                    != txn.raw().get(transfer::PREPARED_IMAGE).await?.is_some()
+                || state.moves.values().any(|transfer| {
+                    transfer.phase == transfer::Phase::Prepared && transfer.chunks.is_none()
+                }) != txn.raw().get(transfer::PREPARED_IMAGE).await?.is_some()
                 || !state.moves.is_empty() && !format.contains(&TRANSFER_FORMAT_ID)
                 || !live::validate(&state, &txn, &format).await?
+                || !state.validate_chunks(&txn, &format).await?
                 || state.id.as_ref().is_some_and(|id| !topology::valid_id(id))
                 || state.topology.as_ref().is_some_and(|topology| {
                     !topology.valid()
@@ -158,7 +161,9 @@ impl Cluster {
             db: Arc::downgrade(db),
             state: RwLock::new(state),
             importing: tokio::sync::Mutex::new(()),
-            live_export: tokio::sync::Mutex::new(()),
+            live_export: Arc::new(tokio::sync::Mutex::new(None)),
+            checkpoint_store,
+            chunk_replies: Arc::new(tokio::sync::Semaphore::new(2)),
         })))
     }
 
@@ -247,8 +252,10 @@ impl Cluster {
             return Ok(());
         };
         if let Some(transfer) = state.moves.get(&slot).filter(|transfer| {
-            transfer.phase == transfer::Phase::Prepared
-                || writes && transfer.phase == transfer::Phase::Sealed
+            matches!(
+                transfer.phase,
+                transfer::Phase::Prepared | transfer::Phase::Receiving
+            ) || writes && transfer.phase == transfer::Phase::Sealed
         }) {
             return Err(transfer.retry());
         }
@@ -277,6 +284,26 @@ impl Cluster {
         use Request::*;
         match request {
             Transfer(request) => self.transfer(db, request, now, replication).await,
+            Live(live::Request::Abort { slot, ref token })
+                if !self
+                    .state
+                    .read()
+                    .unwrap()
+                    .moves
+                    .get(&slot)
+                    .is_some_and(|transfer| transfer.proof.live && transfer.proof.id == *token) =>
+            {
+                self.transfer(
+                    db,
+                    transfer::Request::CancelSource {
+                        slot,
+                        id: token.clone(),
+                    },
+                    now,
+                    replication,
+                )
+                .await
+            }
             Live(request) => self.live(db, request, now, replication).await,
             SetNodeId(id) => {
                 let mut state = self.state.read().unwrap().clone();
@@ -376,19 +403,6 @@ impl Cluster {
                 topology.version = version;
                 self.save(db, state).await?;
                 Ok(Reply::Simple("OK"))
-            }
-            SlotKeys { slot, count } => {
-                if replication.is_some_and(Replication::unavailable) {
-                    return Ok(Reply::error(
-                        "LOADING Kvslate replica is installing a checkpoint",
-                    ));
-                }
-                let txn = Txn::begin(db)?;
-                let sequence = txn.snapshot_seq();
-                let reply = txn.slot_keys(slot, count, now).await?;
-                drop(txn);
-                crate::wait_durable(db.subscribe(), sequence, WORK_BUDGET).await?;
-                Ok(reply)
             }
             request => {
                 let state = self.state.read().unwrap();

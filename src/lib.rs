@@ -1,3 +1,9 @@
+//! Kvslate is a durable key-value server for Redis clients. It stores data with SlateDB.
+//!
+//! This crate exists to install the `kvslated`, `kvslate-migrate` and
+//! `kvslate-supervisor` programs. The library items are internal to those
+//! programs. They have no stability guarantee and can change in each release.
+
 mod admin;
 mod bloom;
 pub mod changes;

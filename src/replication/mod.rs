@@ -191,11 +191,27 @@ impl Replication {
         args: &[&[u8]],
         bulk: bool,
     ) -> Result<Bytes, &'static str> {
+        self.slot_request_with_limit(
+            address,
+            expected,
+            args,
+            bulk.then_some(crate::resp::MAX_REPLY),
+        )
+        .await
+    }
+
+    pub(crate) async fn slot_request_with_limit(
+        &self,
+        address: std::net::SocketAddr,
+        expected: &str,
+        args: &[&[u8]],
+        bulk_limit: Option<usize>,
+    ) -> Result<Bytes, &'static str> {
         let endpoint = Endpoint {
             host: address.ip().to_string(),
             port: address.port(),
         };
-        wire::slot_request(self, &endpoint, expected, args, bulk).await
+        wire::slot_request(self, &endpoint, expected, args, bulk_limit).await
     }
 
     pub(crate) async fn run(self: Arc<Self>, engine: Engine, port: u16) {

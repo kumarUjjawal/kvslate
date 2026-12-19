@@ -181,7 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             dry_run: false,
         });
     }
-    let builder = Db::builder(prefix, store)
+    let builder = Db::builder(prefix.clone(), store.clone())
         .with_settings(settings)
         .with_metrics_recorder(metrics.clone());
     let builder = if cache_mib == 0 {
@@ -201,7 +201,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let db = Arc::new(tokio::time::timeout(Duration::from_secs(60), builder.build()).await??);
     kvslate::server::initialize(&db).await?;
-    let cluster = kvslate::server::configure_cluster(&db, cluster_enabled).await?;
+    let cluster =
+        kvslate::server::configure_cluster_with_store(&db, cluster_enabled, prefix, store).await?;
     let replication = kvslate::server::configure_replication(
         db.clone(),
         capture_enabled,

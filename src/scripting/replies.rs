@@ -84,7 +84,7 @@ pub(super) fn to_lua(lua: &Lua, reply: Reply, protocol: Protocol) -> Result<Valu
         }
         Reply::Set(items) => sequence(lua, items, protocol)?,
         Reply::Silent => Value::Nil,
-        Reply::EncodedCollection(_) => unreachable!("scripts use the inline collection budget"),
+        Reply::Encoded(_) => unreachable!("scripts use the inline collection budget"),
     };
     Ok(value)
 }

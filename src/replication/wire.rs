@@ -289,7 +289,7 @@ pub(super) async fn slot_request(
     endpoint: &Endpoint,
     expected: &str,
     args: &[&[u8]],
-    bulk: bool,
+    bulk_limit: Option<usize>,
 ) -> Result<Bytes, &'static str> {
     tokio::time::timeout(IO_BUDGET, async {
         let mut io = authenticated(repl, endpoint).await?;
@@ -305,8 +305,8 @@ pub(super) async fn slot_request(
         request(&mut io, args)
             .await
             .map_err(|_| "slot transfer request interrupted")?;
-        if bulk {
-            return slot_bulk(&mut io, crate::resp::MAX_REPLY)
+        if let Some(limit) = bulk_limit {
+            return slot_bulk(&mut io, limit)
                 .await
                 .map_err(|_| "slot transfer source did not provide an image");
         }

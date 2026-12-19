@@ -127,6 +127,18 @@ impl Cursors {
                 }
             },
         };
+        let hidden = if matches!(scope, Scope::Root) && txn.cluster_index_enabled() {
+            txn.hidden_slots().await?
+        } else {
+            Vec::new()
+        };
+        if txn
+            .slot_visibility_has_no_keys(txn.epoch(), &hidden)
+            .await?
+        {
+            self.records.remove(&scan.cursor);
+            return Ok(reply(0, Vec::new()));
+        }
         let mut examined = 0;
         let mut response_bytes = 64;
         let mut items = Vec::new();
@@ -159,7 +171,8 @@ impl Cursors {
                     Scope::Collection { .. } => true,
                     Scope::Root => {
                         let root = Root::decode(value.clone())?;
-                        root.is_live(now)
+                        !hidden.iter().any(|hidden| hidden.contains(&name))
+                            && root.is_live(now)
                             && scan.kind.as_ref().is_none_or(|kind| {
                                 kind.eq_ignore_ascii_case(root.value.kind().as_bytes())
                                     || matches!(root.value, Value::Json(_))

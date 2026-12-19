@@ -166,6 +166,10 @@ def pipelined_durability():
             value = b"x" * (768 * 1024)
             expect(client, ("SET", "pipeline:large", value), OK)
             pipeline(client, [("GET", "pipeline:large")] * 3, [(b"$", value)] * 3)
+            pipeline(client, [
+                ("GET", "pipeline:hash"), ("GET", "pipeline:absent"),
+                ("SELECT", 1), ("GET", keys[0]), ("SELECT", 0), ("GET", keys[0]),
+            ], [WRONG_TYPE, (b"$", None), OK, (b"$", None), OK, (b"$", b"new")])
 
 
 

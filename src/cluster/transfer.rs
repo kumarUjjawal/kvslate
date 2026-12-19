@@ -7,12 +7,18 @@ use uuid::Uuid;
 use crate::engine::{Engine, Job};
 use crate::replication::Replication;
 use crate::resp::Reply;
-use crate::storage::{SlotImageError, StorageError, Txn};
+use crate::storage::{CHUNK_FORMAT_ID, SlotCounts, SlotImageError, StorageError, Txn};
+
+mod chunks;
+pub(crate) use chunks::Fetch;
+pub(crate) use chunks::LIVE_CHUNKS_FORMAT_ID;
+use chunks::Pull;
+pub(super) use chunks::{CheckpointStore, CheckpointWork, Pull as ChunkPull, encode_chunk_reply};
 
 use super::{Cluster, SLOT_COUNT, State, valid_id};
 
 pub(crate) const FORMAT_ID: u8 = 19;
-pub(super) const MAX_TRANSFERS: usize = 64;
+pub(crate) const MAX_TRANSFERS: usize = 64;
 pub(super) const MAX_PROOF: usize = 1024;
 pub(super) const PREPARED_IMAGE: [u8; 2] = [0x52, 1];
 
@@ -55,6 +61,8 @@ pub(super) enum Phase {
     Active,
     Copying,
     CatchingUp,
+    Receiving,
+    Cancelled,
 }
 
 impl Phase {
@@ -66,6 +74,8 @@ impl Phase {
             Self::Active => "active",
             Self::Copying => "copying",
             Self::CatchingUp => "catching-up",
+            Self::Receiving => "receiving",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -76,6 +86,12 @@ pub(super) struct Transfer {
     pub(super) phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) chunks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) checkpoint: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "skip_is_zero")]
+    pub(super) delta_skip: u32,
 }
 
 impl Transfer {
@@ -88,13 +104,52 @@ impl Transfer {
     }
 }
 
+fn skip_is_zero(skip: &u32) -> bool {
+    *skip == 0
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ImportMode {
+    Copy,
+    Prepare,
+    Abort,
+    Step,
+}
+
 pub(crate) enum Request {
-    Seal { slot: u16, target: String },
-    Fetch { slot: u16, target: String },
-    Release { slot: u16, id: String },
-    Status(u16),
-    Ready { slot: u16, id: String },
-    Stage { proof: Proof, image: Bytes },
+    Seal {
+        slot: u16,
+        target: String,
+    },
+    Fetch {
+        slot: u16,
+        target: String,
+    },
+    Release {
+        slot: u16,
+        id: String,
+        counts: Option<SlotCounts>,
+    },
+    Status {
+        slot: u16,
+        progress: bool,
+    },
+    Ready {
+        slot: u16,
+        id: String,
+        chunked: bool,
+    },
+    Advance(chunks::Advance),
+    CancelSource {
+        slot: u16,
+        id: String,
+    },
+    DiscardChunks(Proof),
+    StageChunk(chunks::StageChunk),
+    Stage {
+        proof: Proof,
+        image: Bytes,
+    },
     Activate(Proof),
 }
 
@@ -119,7 +174,11 @@ impl State {
         self.moves.values().find(|transfer| {
             matches!(
                 transfer.phase,
-                Phase::Sealed | Phase::Prepared | Phase::Copying | Phase::CatchingUp
+                Phase::Sealed
+                    | Phase::Prepared
+                    | Phase::Copying
+                    | Phase::CatchingUp
+                    | Phase::Receiving
             )
         })
     }
@@ -128,15 +187,17 @@ impl State {
         self.moves.len() <= MAX_TRANSFERS
             && self.moves.iter().all(|(&slot, transfer)| {
                 transfer.proof.valid(slot)
-                    && self.id.as_ref()
-                        == Some(match transfer.phase {
-                            Phase::Copying | Phase::Sealed | Phase::Released => {
-                                &transfer.proof.source
-                            }
-                            Phase::CatchingUp | Phase::Prepared | Phase::Active => {
-                                &transfer.proof.target
-                            }
-                        })
+                    && self.id.as_ref().is_some_and(|id| match transfer.phase {
+                        Phase::Copying | Phase::Sealed | Phase::Released => {
+                            *id == transfer.proof.source
+                        }
+                        Phase::CatchingUp | Phase::Prepared | Phase::Active | Phase::Receiving => {
+                            *id == transfer.proof.target
+                        }
+                        Phase::Cancelled => {
+                            *id == transfer.proof.source || *id == transfer.proof.target
+                        }
+                    })
             })
     }
 }
@@ -158,6 +219,7 @@ impl Cluster {
             return Ok(repl.readonly());
         }
         let mut state = self.state.read().unwrap().clone();
+        let pending = state.pending_transfer();
         let (Some(id), Some(topology)) = (&state.id, &mut state.topology) else {
             return Ok(denied());
         };
@@ -168,9 +230,14 @@ impl Cluster {
             return Ok(denied());
         }
         let mut txn = Txn::begin_capturing(db, true)?;
+        let mut checkpoint = None;
         match request {
             Request::Seal { slot, target } => {
-                if let Some(transfer) = state.moves.get(&slot) {
+                if let Some(transfer) = state
+                    .moves
+                    .get(&slot)
+                    .filter(|transfer| transfer.phase != Phase::Cancelled)
+                {
                     return Ok(
                         if transfer.proof.target == target
                             && matches!(transfer.phase, Phase::Sealed | Phase::Released)
@@ -181,13 +248,8 @@ impl Cluster {
                         },
                     );
                 }
-                if state.moves.len() == MAX_TRANSFERS
-                    || state.moves.values().any(|transfer| {
-                        matches!(
-                            transfer.phase,
-                            Phase::Sealed | Phase::Prepared | Phase::Copying | Phase::CatchingUp
-                        )
-                    })
+                if state.moves.len() == MAX_TRANSFERS && !state.moves.contains_key(&slot)
+                    || pending
                     || topology.owner(slot).id != *id
                     || !topology.can_transfer(slot, &target)
                 {
@@ -196,21 +258,20 @@ impl Cluster {
                 let Some(version) = topology.version.checked_add(1) else {
                     return Ok(denied());
                 };
-                match txn.export_slot(slot).await {
-                    Ok(_) => {}
-                    Err(SlotImageError::Limit) => return Ok(limit()),
-                    Err(SlotImageError::Storage(error)) => return Err(error),
-                }
                 let mut route = topology.clone();
                 if route.transfer(slot, &target, version).is_err() {
                     return Ok(denied());
                 }
                 let position = crate::changes::transaction_position(txn.raw()).await?;
+                txn.require_format(CHUNK_FORMAT_ID);
                 state.moves.insert(
                     slot,
                     Transfer {
                         phase: Phase::Sealed,
                         from: None,
+                        chunks: Some(0),
+                        checkpoint: None,
+                        delta_skip: 0,
                         proof: Proof {
                             slot,
                             source: id.clone(),
@@ -232,6 +293,11 @@ impl Cluster {
                 }) else {
                     return Ok(denied());
                 };
+                if transfer.chunks.is_some() {
+                    return Ok(Reply::error(
+                        "ERR offline slot transfer requires SLOTFETCH2",
+                    ));
+                }
                 let image = match txn.export_slot(slot).await {
                     Ok(image) => image,
                     Err(SlotImageError::Limit) => return Ok(limit()),
@@ -239,31 +305,125 @@ impl Cluster {
                 };
                 return Ok(Reply::bulk(encode(&transfer.proof, image)?));
             }
-            Request::Ready { slot, id } => {
-                return Ok(
-                    if state.moves.get(&slot).is_some_and(|transfer| {
-                        transfer.proof.id == id
-                            && matches!(transfer.phase, Phase::Prepared | Phase::Active)
-                    }) {
-                        Reply::Simple("OK")
-                    } else {
-                        denied()
-                    },
-                );
+            Request::Ready { slot, id, chunked } => {
+                let Some(transfer) = state.moves.get(&slot).filter(|transfer| {
+                    transfer.proof.id == id
+                        && transfer.chunks.is_some() == chunked
+                        && matches!(transfer.phase, Phase::Prepared | Phase::Active)
+                }) else {
+                    return Ok(denied());
+                };
+                if !chunked {
+                    return Ok(Reply::Simple("OK"));
+                }
+                if transfer.phase != Phase::Prepared {
+                    return Ok(denied());
+                }
+                let counts = txn
+                    .hidden_slot(slot)
+                    .await?
+                    .filter(|hidden| !hidden.reclaim)
+                    .ok_or(StorageError::Format)?
+                    .counts;
+                return Ok(Reply::bulk(counts.encode()));
             }
-            Request::Status(slot) => {
-                return Ok(state
+            Request::Advance(advance) => {
+                if !Self::advance_chunk(&mut state, &txn, advance)? {
+                    return Ok(denied());
+                }
+            }
+            Request::StageChunk(chunk) => {
+                let reply = Self::stage_chunk(&mut state, &mut txn, chunk).await?;
+                if reply != Reply::Simple("OK") {
+                    return Ok(reply);
+                }
+            }
+            Request::Status { slot, progress } => {
+                let transfer = state
                     .moves
                     .get(&slot)
-                    .map_or(Reply::Bulk(None), |transfer| {
-                        Reply::Array(vec![
-                            Reply::bulk(transfer.phase.name()),
-                            Reply::bulk(transfer.proof.id.clone()),
-                            Reply::Integer(transfer.proof.version),
-                            Reply::bulk(transfer.proof.stream.clone()),
-                            Reply::bulk(transfer.proof.next.to_string()),
-                        ])
-                    }));
+                    .filter(|transfer| transfer.phase != Phase::Cancelled || !transfer.proof.live);
+                if progress {
+                    let Some(transfer) = transfer else {
+                        return Ok(Reply::Bulk(None));
+                    };
+                    let staged = txn
+                        .hidden_slot(slot)
+                        .await?
+                        .filter(|hidden| !hidden.reclaim);
+                    return Ok(Reply::Array(vec![
+                        Reply::bulk(transfer.phase.name()),
+                        transfer
+                            .chunks
+                            .map_or(Reply::Bulk(None), |count| Reply::bulk(count.to_string())),
+                        staged.map_or(Reply::Bulk(None), |hidden| {
+                            Reply::Integer(hidden.counts.keys)
+                        }),
+                    ]));
+                }
+                return Ok(transfer.map_or(Reply::Bulk(None), |transfer| {
+                    Reply::Array(vec![
+                        Reply::bulk(transfer.phase.name()),
+                        Reply::bulk(transfer.proof.id.clone()),
+                        Reply::Integer(transfer.proof.version),
+                        Reply::bulk(transfer.proof.stream.clone()),
+                        Reply::bulk(transfer.proof.next.to_string()),
+                    ])
+                }));
+            }
+            Request::CancelSource { slot, id: token } => {
+                if topology.owner(slot).id != *id {
+                    return Ok(denied());
+                }
+                let Some(transfer) = state
+                    .moves
+                    .get_mut(&slot)
+                    .filter(|transfer| transfer.proof.id == token)
+                else {
+                    return Ok(Reply::Simple("OK"));
+                };
+                if transfer.phase == Phase::Cancelled {
+                    return Ok(Reply::Simple("OK"));
+                }
+                if transfer.proof.live || transfer.phase != Phase::Sealed {
+                    return Ok(denied());
+                }
+                if transfer.chunks.is_some() {
+                    Self::clear_chunk_export(&txn)?;
+                }
+                txn.require_format(CHUNK_FORMAT_ID);
+                transfer.phase = Phase::Cancelled;
+            }
+            Request::DiscardChunks(proof) => {
+                let Some(transfer) = state
+                    .moves
+                    .get_mut(&proof.slot)
+                    .filter(|transfer| transfer.proof == proof)
+                else {
+                    return Ok(denied());
+                };
+                if transfer.phase == Phase::Cancelled {
+                    return Ok(Reply::Simple("OK"));
+                }
+                if !matches!(
+                    transfer.phase,
+                    Phase::Receiving | Phase::CatchingUp | Phase::Prepared
+                ) {
+                    return Ok(denied());
+                }
+                if transfer.chunks.is_some() {
+                    let mut hidden = txn
+                        .hidden_slot(proof.slot)
+                        .await?
+                        .ok_or(StorageError::Format)?;
+                    hidden.reclaim = true;
+                    txn.set_hidden_slot(hidden)?;
+                    txn.reclaim_hidden_slot().await?;
+                } else {
+                    txn.delete_cluster_record(&PREPARED_IMAGE)?;
+                }
+                txn.require_format(CHUNK_FORMAT_ID);
+                transfer.phase = Phase::Cancelled;
             }
             Request::Stage { proof, image } => {
                 if let Some(transfer) = state.moves.get(&proof.slot) {
@@ -280,12 +440,7 @@ impl Cluster {
                 if proof.live
                     || !proof.valid(proof.slot)
                     || state.moves.len() == MAX_TRANSFERS
-                    || state.moves.values().any(|transfer| {
-                        matches!(
-                            transfer.phase,
-                            Phase::Sealed | Phase::Prepared | Phase::Copying | Phase::CatchingUp
-                        )
-                    })
+                    || pending
                     || proof.target != *id
                     || topology.owner(proof.slot).id != proof.source
                     || topology.version.checked_add(1) != Some(proof.version)
@@ -314,11 +469,18 @@ impl Cluster {
                     Transfer {
                         phase: Phase::Prepared,
                         from: None,
+                        chunks: None,
+                        checkpoint: None,
+                        delta_skip: 0,
                         proof,
                     },
                 );
             }
-            Request::Release { slot, id: token } => {
+            Request::Release {
+                slot,
+                id: token,
+                counts,
+            } => {
                 let Some(transfer) = state
                     .moves
                     .get_mut(&slot)
@@ -332,10 +494,21 @@ impl Cluster {
                 if transfer.phase != Phase::Sealed {
                     return Ok(denied());
                 }
-                txn.remove_slot(slot).await?;
+                if let Some(counts) = counts {
+                    if transfer.chunks.is_none()
+                        || !Self::finish_chunk_export(&txn, slot, counts).await?
+                    {
+                        return Ok(denied());
+                    }
+                } else if transfer.chunks.is_none() {
+                    txn.remove_slot(slot).await?;
+                } else {
+                    return Ok(denied());
+                }
                 if transfer.proof.live {
                     txn.delete_cluster_record(&super::live::SEALED_DELTA)?;
                     transfer.from = None;
+                    checkpoint = Some((token.clone(), transfer.checkpoint.take()));
                 }
                 topology.transfer(slot, &transfer.proof.target, transfer.proof.version)?;
                 transfer.phase = Phase::Released;
@@ -354,13 +527,17 @@ impl Cluster {
                 if transfer.phase != Phase::Prepared {
                     return Ok(denied());
                 }
-                let image = txn
-                    .raw()
-                    .get(PREPARED_IMAGE)
-                    .await?
-                    .ok_or(StorageError::Format)?;
-                txn.install_slot(proof.slot, image).await?;
-                txn.delete_cluster_record(&PREPARED_IMAGE)?;
+                if transfer.chunks.is_some() {
+                    txn.reveal_slot(proof.slot)?;
+                } else {
+                    let image = txn
+                        .raw()
+                        .get(PREPARED_IMAGE)
+                        .await?
+                        .ok_or(StorageError::Format)?;
+                    txn.install_slot(proof.slot, image).await?;
+                    txn.delete_cluster_record(&PREPARED_IMAGE)?;
+                }
                 topology.transfer(proof.slot, id, proof.version)?;
                 transfer.phase = Phase::Active;
             }
@@ -370,6 +547,9 @@ impl Cluster {
         let sequence = txn.commit_at(now).await?;
         crate::wait_durable(db.subscribe(), sequence, crate::engine::WORK_BUDGET).await?;
         *self.state.write().unwrap() = state;
+        if let Some((transfer, id)) = checkpoint {
+            self.remove_copy_checkpoint(transfer, id);
+        }
         Ok(Reply::Simple("OK"))
     }
 
@@ -404,7 +584,7 @@ impl Cluster {
         token: String,
         size: usize,
     ) -> Option<Reply> {
-        let peer = {
+        let (peer, chunked) = {
             let state = self.state.read().unwrap();
             let Some(transfer) = state
                 .moves
@@ -416,40 +596,50 @@ impl Cluster {
             if transfer.phase == Phase::Released {
                 return Some(Reply::Simple("OK"));
             }
-            state
-                .topology
-                .as_ref()
-                .and_then(|map| map.node(&transfer.proof.target))
-                .cloned()
+            (
+                state
+                    .topology
+                    .as_ref()
+                    .and_then(|map| map.node(&transfer.proof.target))
+                    .cloned(),
+                transfer.chunks.is_some(),
+            )
         };
         let (Some(peer), Some(replication)) = (peer, engine.replication.as_ref()) else {
             return Some(denied());
         };
         let slot_text = slot.to_string();
-        if let Err(error) = replication
+        let response = replication
             .slot_request(
                 peer.endpoint,
                 &peer.id,
                 &[
                     b"CLUSTERX",
-                    b"SLOTREADY",
+                    if chunked { b"SLOTREADY2" } else { b"SLOTREADY" },
                     slot_text.as_bytes(),
                     token.as_bytes(),
                 ],
-                false,
+                chunked,
             )
-            .await
-        {
-            return Some(Reply::error(format!("ERR {error}")));
-        }
-        engine
-            .execute(
-                Job::Cluster(crate::command::cluster::Request::Transfer(
-                    Request::Release { slot, id: token },
-                )),
-                size,
-            )
-            .await
+            .await;
+        let counts = match response {
+            Ok(bytes) if chunked => match SlotCounts::decode(&bytes) {
+                Ok(counts) => Some(counts),
+                Err(_) => return Some(denied()),
+            },
+            Ok(_) => None,
+            Err(error) => return Some(Reply::error(format!("ERR {error}"))),
+        };
+        self.ordered_transfer(
+            engine,
+            Request::Release {
+                slot,
+                id: token,
+                counts,
+            },
+            size,
+        )
+        .await
     }
 
     pub(crate) async fn import(
@@ -457,7 +647,7 @@ impl Cluster {
         engine: &Engine,
         slot: u16,
         source: String,
-        prepare_only: bool,
+        mode: ImportMode,
     ) -> Option<Reply> {
         let Ok(_permit) = self.importing.try_lock() else {
             return Some(retry());
@@ -471,53 +661,70 @@ impl Cluster {
                 "ERR offline slot transfer requires TLS replication",
             ));
         };
-        let slot_text = slot.to_string();
-        let proof = if let Some(transfer) = existing {
-            if transfer.proof.live {
+        if mode == ImportMode::Abort {
+            let Some(transfer) = existing else {
+                return Some(Reply::Simple("OK"));
+            };
+            if transfer.proof.live
+                || !matches!(
+                    transfer.phase,
+                    Phase::Receiving | Phase::Prepared | Phase::Cancelled
+                )
+            {
                 return Some(denied());
             }
-            match transfer.phase {
-                Phase::Active => return Some(Reply::Simple("OK")),
-                Phase::Prepared => transfer.proof,
-                _ => return Some(denied()),
-            }
-        } else {
-            let response = replication
+            let slot_text = slot.to_string();
+            if let Err(error) = replication
                 .slot_request(
                     endpoint,
                     &source,
                     &[
                         b"CLUSTERX",
-                        b"SLOTFETCH",
+                        b"ABORT",
                         slot_text.as_bytes(),
-                        local.as_bytes(),
+                        transfer.proof.id.as_bytes(),
                     ],
-                    true,
+                    false,
                 )
+                .await
+            {
+                return Some(Reply::error(format!("ERR {error}")));
+            }
+            return self
+                .ordered_transfer(engine, Request::DiscardChunks(transfer.proof), MAX_PROOF)
                 .await;
-            let (proof, image) = match response.and_then(decode) {
-                Ok(data) => data,
-                Err(error) => return Some(Reply::error(format!("ERR {error}"))),
-            };
-            if proof.slot != slot || proof.source != source || proof.target != local {
-                return Some(denied());
-            }
-            let size = image.len().saturating_add(MAX_PROOF);
-            let reply = engine
-                .execute(
-                    Job::Cluster(crate::command::cluster::Request::Transfer(Request::Stage {
-                        proof: proof.clone(),
-                        image,
-                    })),
-                    size,
+        }
+        let existing = existing.filter(|transfer| transfer.phase != Phase::Cancelled);
+        let slot_text = slot.to_string();
+        let proof = match existing.as_ref() {
+            Some(transfer) if transfer.proof.live => return Some(denied()),
+            Some(transfer) if transfer.phase == Phase::Active => return Some(Reply::Simple("OK")),
+            Some(transfer) if transfer.phase == Phase::Prepared => transfer.proof.clone(),
+            Some(transfer) if transfer.phase != Phase::Receiving => return Some(denied()),
+            _ => match self
+                .pull_chunks(
+                    engine,
+                    slot,
+                    (&local, endpoint, &source),
+                    existing,
+                    (false, mode == ImportMode::Step),
                 )
-                .await?;
-            if reply != Reply::Simple("OK") {
-                return Some(reply);
-            }
-            proof
+                .await?
+            {
+                Ok(Pull::Prepared(proof)) => proof,
+                Ok(Pull::Pending) => return Some(Reply::Simple("CONTINUE")),
+                Ok(Pull::Restart(_) | Pull::Waiting) => return Some(denied()),
+                Ok(Pull::Legacy) => match self
+                    .pull_legacy(engine, slot, &local, endpoint, &source)
+                    .await?
+                {
+                    Ok(proof) => proof,
+                    Err(reply) => return Some(reply),
+                },
+                Err(reply) => return Some(reply),
+            },
         };
-        if prepare_only {
+        if mode == ImportMode::Prepare {
             return Some(Reply::Simple("OK"));
         }
         if let Err(error) = replication
@@ -544,6 +751,51 @@ impl Cluster {
                 MAX_PROOF,
             )
             .await
+    }
+    async fn pull_legacy(
+        &self,
+        engine: &Engine,
+        slot: u16,
+        local: &str,
+        endpoint: SocketAddr,
+        source: &str,
+    ) -> Option<Result<Proof, Reply>> {
+        let replication = engine.replication.as_ref()?;
+        let slot_text = slot.to_string();
+        let response = replication
+            .slot_request(
+                endpoint,
+                source,
+                &[
+                    b"CLUSTERX",
+                    b"SLOTFETCH",
+                    slot_text.as_bytes(),
+                    local.as_bytes(),
+                ],
+                true,
+            )
+            .await;
+        let (proof, image) = match response.and_then(decode) {
+            Ok(data) => data,
+            Err(error) => return Some(Err(Reply::error(format!("ERR {error}")))),
+        };
+        if proof.slot != slot || proof.source != source || proof.target != local {
+            return Some(Err(denied()));
+        }
+        let size = image.len().saturating_add(MAX_PROOF);
+        let reply = engine
+            .execute(
+                Job::Cluster(crate::command::cluster::Request::Transfer(Request::Stage {
+                    proof: proof.clone(),
+                    image,
+                })),
+                size,
+            )
+            .await?;
+        if reply != Reply::Simple("OK") {
+            return Some(Err(reply));
+        }
+        Some(Ok(proof))
     }
 }
 

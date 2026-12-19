@@ -4,6 +4,21 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.95"
+description = "A durable key-value server for Redis clients that stores data with SlateDB on S3 or on a local disk"
+repository = "https://github.com/kumarUjjawal/kvslate"
+homepage = "https://github.com/kumarUjjawal/kvslate"
+readme = "README.md"
+keywords = ["redis", "key-value", "database", "slatedb", "s3"]
+categories = ["database-implementations", "command-line-utilities"]
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE",
+]
 
 [features]
 fuzzing = []

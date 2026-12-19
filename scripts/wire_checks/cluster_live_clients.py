@@ -13,7 +13,7 @@ import time
 
 from .changes import head
 from .cluster import NIL, OK, moved, slot_of, wait_for
-from .cluster_live import LIVE_RETRY, cursor
+from .cluster_live import LIVE_RETRY, cursor, prepare
 from .cluster_move import ClusterFixture, captured_rows, seed, status
 from .replication import PASSWORD, wait_for as wait_replica
 from .runner import Client
@@ -150,7 +150,7 @@ def run(directory, stack):
     while_live([0, 0])
     assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
     _, aborted, _ = status(source, slot)
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+    prepare(target, slot, cluster.ids[0])
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "ABORT") == OK
     assert source.command("CLUSTERX", "MIGRATION", slot) == NIL
     assert target.command("CLUSTERX", "MIGRATION", slot) == NIL
@@ -171,7 +171,7 @@ def run(directory, stack):
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE")[0] == b"-"
     assert target.command("CLUSTERX", "MIGRATION", slot) == NIL
     cluster.gates[0].resume()
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+    prepare(target, slot, cluster.ids[0])
     cluster.gates[0].cut()
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE")[0] == b"-"
     cluster.restart(0)
@@ -183,7 +183,7 @@ def run(directory, stack):
     while_live(before)
     cutoff_start = time.monotonic()
     for _ in range(12):
-        assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE", "PREPARE") == OK
+        prepare(target, slot, cluster.ids[0])
         tag, tail = source.command("CLUSTERX", "SLOTLIVEFENCE", slot, token, cursor(target, slot))
         assert tag == b"$"
         if tail != b"restart":
@@ -278,6 +278,8 @@ def overload(cluster):
     bursts = []
 
     def on_copy():
+        if bursts:
+            return
         with Client(cluster.listeners[0], cluster.trust) as writer:
             # Allow these writes to be acknowledged before delivering the base
             # image. Neither retention nor the slow consumer pins the source.
@@ -290,16 +292,14 @@ def overload(cluster):
     gate.on_copy = on_copy
     gate.RequestHandlerClass = DelayCopy
     assert source.command("CLUSTERX", "MIGRATE", slot, cluster.ids[1], "LIVE") == OK
-    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE") == (
-        b"-", b"ERR live slot transfer could not converge within its work limit",
-    )
-    assert bursts == [70, 70], bursts
-    assert source.command("CLUSTERX", "MIGRATION", slot) == NIL
-    assert target.command("CLUSTERX", "MIGRATION", slot) == NIL
-    assert target.command("GET", wide) == moved(slot, cluster.addresses[0])
-    assert source.command("GET", wide) == (b"$", value)
-    assert source.command("INCR", count) == (b":", 141)
-    print("live cluster: automatic abort after two copies each fell 70 acknowledged writes behind")
+    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "LIVE") == OK
+    assert bursts == [70], bursts
+    assert status(target, slot)[0] == b"active"
+    assert source.command("GET", wide) == moved(slot, cluster.addresses[1])
+    assert target.command("GET", wide) == (b"$", value)
+    assert target.command("INCR", count) == (b":", 71)
+    print("live cluster: caught up across more than 64 acknowledged changes")
+
 
 
 if __name__ == "__main__":

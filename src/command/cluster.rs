@@ -119,18 +119,18 @@ pub(crate) enum CommandMode {
     Import {
         slot: u16,
         source: String,
-        prepare_only: bool,
+        mode: cluster::transfer::ImportMode,
     },
     Release {
         slot: u16,
         id: String,
     },
+    FetchChunk(cluster::transfer::Fetch),
     LiveRead(cluster::live::Read),
     LiveImport {
         slot: u16,
         source: String,
-        prepare_only: bool,
-        abort: bool,
+        mode: cluster::transfer::ImportMode,
     },
 }
 
@@ -209,7 +209,7 @@ fn operator_request(args: &[Bytes]) -> Result<CommandMode, Reply> {
     let sub = args.first().ok_or_else(help)?;
     let is = |name: &[u8]| sub.eq_ignore_ascii_case(name);
     use cluster::live::{Read, Request as Live};
-    use cluster::transfer::Request as Transfer;
+    use cluster::transfer::{ImportMode, Request as Transfer};
     let id = |raw: &Bytes| {
         std::str::from_utf8(raw)
             .ok()
@@ -230,21 +230,20 @@ fn operator_request(args: &[Bytes]) -> Result<CommandMode, Reply> {
                 target: id(target)?,
             }))
         }
-        [number, source, mode, flag @ ..]
-            if is(b"import")
-                && mode.eq_ignore_ascii_case(b"live")
-                && (flag.is_empty()
-                    || matches!(flag, [arg] if arg.eq_ignore_ascii_case(b"prepare") || arg.eq_ignore_ascii_case(b"abort"))) =>
+        [number, source, live, rest @ ..]
+            if is(b"import") && live.eq_ignore_ascii_case(b"live") =>
         {
+            let mode = match rest {
+                [] => ImportMode::Copy,
+                [flag] if flag.eq_ignore_ascii_case(b"prepare") => ImportMode::Prepare,
+                [flag] if flag.eq_ignore_ascii_case(b"abort") => ImportMode::Abort,
+                [flag] if flag.eq_ignore_ascii_case(b"step") => ImportMode::Step,
+                _ => return Err(help()),
+            };
             CommandMode::LiveImport {
                 slot: slot(number)?,
                 source: id(source)?,
-                prepare_only: flag
-                    .first()
-                    .is_some_and(|arg| arg.eq_ignore_ascii_case(b"prepare")),
-                abort: flag
-                    .first()
-                    .is_some_and(|arg| arg.eq_ignore_ascii_case(b"abort")),
+                mode,
             }
         }
         [number, proof] if is(b"abort") => CommandMode::Manage(Request::Live(Live::Abort {
@@ -264,10 +263,32 @@ fn operator_request(args: &[Bytes]) -> Result<CommandMode, Reply> {
                 .filter(|next| *next > 0)
                 .ok_or_else(help)?;
             if is(b"slotlivecatch") {
-                CommandMode::LiveRead(Read::Catch { slot, token, next })
+                CommandMode::LiveRead(Read::Catch {
+                    slot,
+                    token,
+                    next,
+                    skip: 0,
+                })
             } else {
                 CommandMode::Manage(Request::Live(Live::Fence { slot, token, next }))
             }
+        }
+        [number, proof, next, skip] if is(b"slotlivecatch") => {
+            let next = std::str::from_utf8(next)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(help)?;
+            let skip = std::str::from_utf8(skip)
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or_else(help)?;
+            CommandMode::LiveRead(Read::Catch {
+                slot: slot(number)?,
+                token: token(proof)?,
+                next,
+                skip,
+            })
         }
         [number, target] if is(b"migrate") => {
             CommandMode::Manage(Request::Transfer(Transfer::Seal {
@@ -275,15 +296,18 @@ fn operator_request(args: &[Bytes]) -> Result<CommandMode, Reply> {
                 target: id(target)?,
             }))
         }
-        [number, source, rest @ ..]
-            if is(b"import")
-                && (rest.is_empty()
-                    || matches!(rest, [flag] if flag.eq_ignore_ascii_case(b"prepare"))) =>
-        {
+        [number, source, rest @ ..] if is(b"import") => {
+            let mode = match rest {
+                [] => ImportMode::Copy,
+                [flag] if flag.eq_ignore_ascii_case(b"prepare") => ImportMode::Prepare,
+                [flag] if flag.eq_ignore_ascii_case(b"abort") => ImportMode::Abort,
+                [flag] if flag.eq_ignore_ascii_case(b"step") => ImportMode::Step,
+                _ => return Err(help()),
+            };
             CommandMode::Import {
                 slot: slot(number)?,
                 source: id(source)?,
-                prepare_only: !rest.is_empty(),
+                mode,
             }
         }
         [number, target] if is(b"slotfetch") => {
@@ -292,8 +316,19 @@ fn operator_request(args: &[Bytes]) -> Result<CommandMode, Reply> {
                 target: id(target)?,
             }))
         }
-        [number, proof] if is(b"slotready") => {
+        [number, target, cursor] if is(b"slotfetch2") => {
+            CommandMode::FetchChunk(cluster::transfer::Fetch {
+                slot: slot(number)?,
+                target: id(target)?,
+                number: std::str::from_utf8(cursor)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or_else(help)?,
+            })
+        }
+        [number, proof] if is(b"slotready") || is(b"slotready2") => {
             CommandMode::Manage(Request::Transfer(Transfer::Ready {
+                chunked: is(b"slotready2"),
                 slot: slot(number)?,
                 id: token(proof)?,
             }))
@@ -302,8 +337,16 @@ fn operator_request(args: &[Bytes]) -> Result<CommandMode, Reply> {
             slot: slot(number)?,
             id: token(proof)?,
         },
-        [number] if is(b"migration") => {
-            CommandMode::Manage(Request::Transfer(Transfer::Status(slot(number)?)))
+        [number, rest @ ..] if is(b"migration") => {
+            let progress = match rest {
+                [] => false,
+                [flag] if flag.eq_ignore_ascii_case(b"progress") => true,
+                _ => return Err(help()),
+            };
+            CommandMode::Manage(Request::Transfer(Transfer::Status {
+                slot: slot(number)?,
+                progress,
+            }))
         }
         [] if is(b"version") => CommandMode::Inspect(Request::Version),
         [] if is(b"myid") => CommandMode::Inspect(Request::MyId),

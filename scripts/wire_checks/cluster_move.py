@@ -1,4 +1,4 @@
-"""Bounded offline transfers between three TLS shards with replicas."""
+"""Offline slot transfers between three TLS shards with replicas."""
 
 import argparse
 from contextlib import ExitStack
@@ -195,12 +195,39 @@ def normal_moves(cluster):
         assert observer.command("GET", key) == moved(slot, cluster.addresses[1])
     assert [target.command("GET", key) for key in keys] == [(b"$", b"42")] * 3
     oversized = next(f"{{oversized{n}}}" for n in range(100) if slot_of(source, f"{{oversized{n}}}") < 5461)
-    for n in range(3):
-        assert source.command("SET", f"{oversized}{n}", b"a" * (768 * 1024)) == OK
-    assert source.command("CLUSTERX", "MIGRATE", slot_of(source, oversized), cluster.ids[1]) == (
-        b"-", b"ERR offline cluster slot exceeds the transfer work limit",
-    )
-    assert source.command("APPEND", f"{oversized}0", b"b") == (b":", 768 * 1024 + 1)
+    slot = slot_of(source, oversized)
+    keys = [prefix + oversized.encode() for prefix in (b"a", b"m\0", b"m1", b"z")]
+    source_other = b"b{bar}"
+    target_other = next(f"b{{retained{n}}}" for n in range(100)
+                        if 5461 <= slot_of(target, f"b{{retained{n}}}") <= 10922)
+    assert source.command("SET", source_other, b"source only") == OK
+    assert target.command("SET", target_other, b"target only") == OK
+    values = [bytes([n]) * (768 * 1024) for n in range(len(keys))]
+    for key, value in zip(keys, values):
+        assert source.command("SET", key, value) == OK
+    assert command(source, "CLUSTERX", "MIGRATE", slot, cluster.ids[1]) == OK
+    for copied in range(1, len(keys)):
+        # Use a new connection for each step. The position belongs to the transfer.
+        with Client(cluster.listeners[1], cluster.trust) as step:
+            assert step.command("AUTH", "operator", SETTINGS["KVSLATE_OPERATOR_PASSWORD"]) == OK
+            assert command(step, "CLUSTERX", "IMPORT", slot, cluster.ids[0], "STEP") == (b"+", b"CONTINUE")
+        parts = (b"$", str(copied).encode())
+        assert command(source, "CLUSTERX", "MIGRATION", slot, "PROGRESS") == (
+            b"*", [(b"$", b"sealed"), parts, (b"$", None)],
+        )
+        assert command(target, "CLUSTERX", "MIGRATION", slot, "PROGRESS") == (
+            b"*", [(b"$", b"receiving"), parts, (b":", copied)],
+        )
+        assert target.command("DBSIZE") == (b":", 388)
+    assert command(target, "CLUSTERX", "IMPORT", slot, cluster.ids[0], "STEP") == OK
+    assert source.command("GET", source_other) == (b"$", b"source only")
+    assert target.command("GET", target_other) == (b"$", b"target only")
+    for key, value in zip(keys, values):
+        assert target.command("GET", key) == (b"$", value)
+    cluster.publish([*slots, slot], 5)
+    wait_for(target, new_replica)
+    for key, value in zip(keys, values):
+        assert new_replica.command("GET", key) == (b"$", value)
     print("cluster: offline pause ms from fence reply to activation reply", [round(row[0], 2) for row in samples])
     print(f"cluster: median {statistics.median(row[0] for row in samples):.2f} ms; seal request through first write ACK",
           [round(row[1], 2) for row in samples])
@@ -222,15 +249,22 @@ def captured_rows(client, start, stop):
 
 
 def fault_move(cluster, baseline=None):
-    source, target, observer, _, new_replica, _ = cluster.clients
+    source, target, observer, old_replica, new_replica, _ = cluster.clients
     tag = b"{b}"
     key = tag + b"counter"
     slot = slot_of(source, key)
     source_start, target_start = head(source), head(target)
     queries = seed(source, tag)
-    wide = tag + b"wide"
-    assert source.command("SET", wide, b"\x00\xff" * (200 * 1024)) == OK
-    queries.append(("GET", wide))
+    for index in range(4):
+        wide = tag + f"wide{index}".encode()
+        assert source.command("SET", wide, bytes([index]) * (400 * 1024)) == OK
+        queries.append(("GET", wide))
+    # Split one collection over multiple chunks as well as splitting roots.
+    wide_hash = tag + b"zhash"
+    for begin in range(0, 1500, 300):
+        fields = [item for index in range(begin, begin + 300) for item in (f"f{index}", f"v{index}")]
+        assert source.command("HSET", wide_hash, *fields) == (b":", 300)
+    queries.append(("HGETALL", wide_hash))
     stable = snapshot(source, queries)
     expected_rows = captured_rows(source, source_start, head(source))
     assert expected_rows
@@ -273,10 +307,37 @@ def fault_move(cluster, baseline=None):
     assert target.command("CLUSTERX", "MIGRATION", slot) == (b"$", None)
     cluster.gates[0].resume()
 
+    wait_for(source, old_replica)
+    with cluster.gates[0].lock:
+        cluster.gates[0].bytes_left = 650 * 1024
+    assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "PREPARE")[0] == b"-"
+    assert status(target, slot) == (b"receiving", transfer, 2)
+    assert target.command("DBSIZE") == (b":", 0)
+    wait_for(target, new_replica)
+    assert new_replica.command("DBSIZE") == (b":", 0)
+    cluster.restart(0)
+    cluster.restart(1)
+    cluster.restart(4)
+    source, target = cluster.clients[:2]
+    new_replica = cluster.clients[4]
+    assert status(source, slot) == (b"sealed", transfer, 2)
+    assert status(target, slot) == (b"receiving", transfer, 2)
+    cluster.gates[0].resume()
+
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0], "PREPARE") == OK
     assert status(target, slot) == (b"prepared", transfer, 2)
     assert target.command("INCR", key) == RETRY
-    assert target.command("SCAN", 0) == (b"*", [(b"$", b"0"), (b"*", [])])
+    cursor = b"0"
+    while True:
+        tag_, (cursor_reply, keys_reply) = command(target, "SCAN", cursor)
+        assert tag_ == b"*" and keys_reply == (b"*", [])
+        cursor = cursor_reply[1]
+        if cursor == b"0":
+            break
+    assert target.command("KEYS", "*") == (b"*", [])
+    assert target.command("RANDOMKEY") == (b"$", None)
+    assert target.command("DBSIZE") == (b":", 0)
+    assert target.command("CLUSTER", "COUNTKEYSINSLOT", slot) == (b":", 0)
     cluster.gates[1].cut()
     assert source.command("CLUSTERX", "SLOTRELEASE", slot, transfer)[0] == b"-"
     assert source.command("GET", key) == (b"$", b"0")
@@ -300,7 +361,10 @@ def fault_move(cluster, baseline=None):
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0]) == OK
     assert status(target, slot) == (b"active", transfer, 2)
     assert target.command("CLUSTERX", "IMPORT", slot, cluster.ids[0]) == OK
-    assert captured_rows(target, target_start, head(target)) == expected_rows
+    copied_rows = captured_rows(target, target_start, head(target))
+    changed = [row for row in copied_rows.keys() & expected_rows.keys() if copied_rows[row] != expected_rows[row]]
+    assert copied_rows == expected_rows, (copied_rows.keys() - expected_rows.keys(),
+                                          expected_rows.keys() - copied_rows.keys(), changed)
     assert snapshot(target, queries) == stable
     for args in (("FT._LIST",), ("FT.CREATE", "idx", "ON", "HASH", "SCHEMA", "a", "TAG"),
                  ("FT.SEARCH", "idx", "*")):

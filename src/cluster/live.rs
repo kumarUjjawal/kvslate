@@ -1,3 +1,6 @@
+mod chunked;
+use chunked::LiveImport;
+
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,9 +11,12 @@ use crate::changes::{Position, Snapshot, transaction_position};
 use crate::engine::{Engine, Job};
 use crate::replication::Replication;
 use crate::resp::Reply;
-use crate::storage::{LiveImageError, SlotImageError, StorageError, Txn, live_image, patch_image};
+use crate::storage::{
+    Delta, LiveImageError, MORE, SlotImageError, StorageError, Txn, delta_progress, export_delta,
+    live_image, patch_image,
+};
 
-use super::transfer::{self, Phase, Proof, Transfer, denied};
+use super::transfer::{self, ImportMode, Phase, Proof, Transfer, denied};
 use super::{Cluster, State};
 
 pub(crate) const FORMAT_ID: u8 = 20;
@@ -21,6 +27,8 @@ const MAX_COPY_ROUNDS: usize = 4;
 const COPY_BUDGET: Duration = Duration::from_secs(5);
 const FINAL_BUDGET: Duration = Duration::from_millis(250);
 const RESTART: &[u8] = b"restart";
+const STALE: &[u8] = b"stale";
+const DELTA_LIMIT: &[u8] = b"delta-limit";
 
 pub(crate) enum Request {
     Begin {
@@ -38,6 +46,11 @@ pub(crate) enum Request {
         previous: Option<u64>,
         final_image: bool,
     },
+    InstallDelta {
+        proof: Proof,
+        previous: (u64, u32),
+        image: Bytes,
+    },
     Abort {
         slot: u16,
         token: String,
@@ -49,19 +62,27 @@ pub(crate) enum Request {
 }
 
 pub(crate) enum Read {
-    Copy { slot: u16, target: String },
-    Catch { slot: u16, token: String, next: u64 },
+    Copy {
+        slot: u16,
+        target: String,
+    },
+    Catch {
+        slot: u16,
+        token: String,
+        next: u64,
+        skip: u32,
+    },
 }
 
 impl Proof {
-    fn position(&self, next: u64) -> Result<Position, StorageError> {
+    pub(super) fn position(&self, next: u64) -> Result<Position, StorageError> {
         Ok(Position {
             stream: self.stream.parse().map_err(|_| StorageError::Format)?,
             next,
         })
     }
 
-    fn same_move(&self, other: &Self) -> bool {
+    pub(super) fn same_move(&self, other: &Self) -> bool {
         self.slot == other.slot
             && self.id == other.id
             && self.source == other.source
@@ -90,7 +111,7 @@ pub(super) async fn validate(
         {
             return Ok(false);
         }
-        staged |= transfer.phase == Phase::CatchingUp;
+        staged |= transfer.phase == Phase::CatchingUp && transfer.chunks.is_none();
         fenced |= transfer.proof.live && transfer.phase == Phase::Sealed;
     }
     Ok(staged == txn.raw().get(CATCH_IMAGE).await?.is_some()
@@ -102,7 +123,7 @@ pub(super) fn retry() -> Reply {
 }
 
 pub(crate) fn fenced(reply: &Reply) -> bool {
-    matches!(reply, Reply::Bulk(Some(bytes)) if bytes.as_ref() != RESTART)
+    matches!(reply, Reply::Bulk(Some(bytes)) if !matches!(bytes.as_ref(), RESTART | STALE | DELTA_LIMIT))
 }
 
 fn tls_required() -> Reply {
@@ -132,6 +153,18 @@ fn result(proof: &Proof, image: Result<Bytes, LiveImageError>) -> Result<Reply, 
     }
 }
 
+fn delta_reply(mut proof: Proof, delta: Delta) -> Result<Reply, StorageError> {
+    Ok(match delta {
+        Delta::Part { next, image } => {
+            proof.next = next;
+            Reply::bulk(transfer::encode(&proof, image)?)
+        }
+        Delta::Busy => Reply::bulk(Bytes::from_static(RESTART)),
+        Delta::Stale => Reply::bulk(Bytes::from_static(STALE)),
+        Delta::Limit => Reply::bulk(Bytes::from_static(DELTA_LIMIT)),
+    })
+}
+
 impl Cluster {
     pub(crate) async fn live_read(&self, request: Read) -> Reply {
         let Some(db) = self.db.upgrade() else {
@@ -142,13 +175,19 @@ impl Cluster {
         };
         let response = tokio::time::timeout(COPY_BUDGET, self.export(&db, request)).await;
         match response {
+            Ok(Ok(reply)) if reply.encoded_upper_bound() > crate::resp::MAX_REPLY => {
+                match self.chunk_replies.clone().try_acquire_owned() {
+                    Ok(permit) => transfer::encode_chunk_reply(reply, permit),
+                    Err(_) => retry(),
+                }
+            }
             Ok(Ok(reply)) => reply,
             _ => Reply::error("ERR could not read a durable live slot image"),
         }
     }
 
     async fn export(&self, db: &Db, request: Read) -> Result<Reply, StorageError> {
-        let (mut proof, from) = {
+        let (mut proof, from, chunked) = {
             let state = self.state.read().unwrap();
             let transfer = match &request {
                 Read::Copy { slot, target } => state
@@ -167,22 +206,45 @@ impl Cluster {
             let proof = transfer.proof.clone();
             let from = match request {
                 Read::Copy { .. } => None,
-                Read::Catch { next, .. } if next >= proof.next => {
-                    Some((proof.position(next)?, crate::changes::MAX_BATCH))
+                Read::Catch { next, skip, .. } if next >= proof.next => {
+                    Some((proof.position(next)?, skip))
                 }
                 _ => return Ok(denied()),
             };
-            (proof, from)
+            (proof, from, transfer.chunks.is_some())
         };
         let snapshot = match Snapshot::open(db, COPY_BUDGET).await {
             Ok(snapshot) => snapshot,
             Err(error) => return position_or_offline(error),
         };
+        if chunked {
+            let Some((from, skip)) = from else {
+                return Ok(Reply::error("ERR live slot transfer requires SLOTFETCH2"));
+            };
+            let delta = export_delta(
+                &snapshot,
+                proof.slot,
+                from,
+                skip,
+                crate::changes::MAX_BATCH,
+                false,
+            )
+            .await?;
+            return delta_reply(proof, delta);
+        }
         if proof.position(proof.next)?.stream != snapshot.next().stream {
             return Ok(denied());
         }
         proof.next = snapshot.next().next;
-        result(&proof, live_image(&snapshot, proof.slot, from).await)
+        result(
+            &proof,
+            live_image(
+                &snapshot,
+                proof.slot,
+                from.map(|(position, _)| (position, crate::changes::MAX_BATCH)),
+            )
+            .await,
+        )
     }
 
     pub(super) async fn live(
@@ -205,8 +267,9 @@ impl Cluster {
         if topology.node(id).is_none_or(|node| node.parent.is_some()) {
             return Ok(denied());
         }
-        let txn = Txn::begin_capturing(db, true)?;
+        let mut txn = Txn::begin_capturing(db, true)?;
         let mut response = Reply::Simple("OK");
+        let mut checkpoint = None;
         let abort = matches!(request, Request::Abort { .. });
         match request {
             Request::Begin { slot, target } => {
@@ -242,6 +305,11 @@ impl Cluster {
                     Ok(position) => position,
                     Err(error) => return position_or_offline(error),
                 };
+                let chunks = self.checkpoint_store.is_some().then_some(0);
+                if chunks.is_some() {
+                    txn.require_format(super::LIVE_CHUNKS_FORMAT_ID);
+                    txn.require_format(crate::storage::CHUNK_FORMAT_ID);
+                }
                 state.moves.insert(
                     slot,
                     Transfer {
@@ -257,6 +325,9 @@ impl Cluster {
                         },
                         phase: Phase::Copying,
                         from: None,
+                        chunks,
+                        checkpoint: None,
+                        delta_skip: 0,
                     },
                 );
             }
@@ -279,28 +350,52 @@ impl Cluster {
                 if transfer.phase != Phase::Copying || next < transfer.proof.next {
                     return Ok(denied());
                 }
-                // Only this small tail runs in the ordered engine. The fence
-                // and its retryable tail commit together before admitting writes.
-                let tail = tokio::time::timeout(FINAL_BUDGET, async {
-                    let snapshot = Snapshot::open(db, FINAL_BUDGET).await?;
-                    let from = transfer.proof.position(next)?;
-                    let image = live_image(&snapshot, slot, Some((from, MAX_FINAL_LAG))).await;
-                    Ok::<_, LiveImageError>((snapshot.next(), image))
-                })
-                .await;
-                let (position, delta) = match tail {
-                    Ok(Ok((position, Ok(delta)))) => (position, delta),
-                    Ok(Err(LiveImageError::Image(SlotImageError::Storage(error))))
-                    | Ok(Ok((_, Err(LiveImageError::Image(SlotImageError::Storage(error)))))) => {
-                        return Err(error);
-                    }
-                    _ => return Ok(Reply::bulk(Bytes::from_static(RESTART))),
-                };
-                transfer.proof.next = position.next;
-                transfer.phase = Phase::Sealed;
-                transfer.from = Some(next);
-                response = Reply::bulk(transfer::encode(&transfer.proof, delta.clone())?);
-                txn.put_cluster_record(&SEALED_DELTA, delta)?;
+                if transfer.chunks.is_some() {
+                    let tail = tokio::time::timeout(FINAL_BUDGET, async {
+                        let snapshot = Snapshot::open(db, FINAL_BUDGET)
+                            .await
+                            .map_err(StorageError::from)?;
+                        let from = transfer.proof.position(next)?;
+                        export_delta(&snapshot, slot, from, 0, MAX_FINAL_LAG, true).await
+                    })
+                    .await;
+                    let tail = match tail {
+                        Ok(result) => result?,
+                        Err(_) => Delta::Busy,
+                    };
+                    let Delta::Part { next: stop, image } = tail else {
+                        return delta_reply(transfer.proof.clone(), tail);
+                    };
+                    transfer.proof.next = stop;
+                    transfer.phase = Phase::Sealed;
+                    transfer.from = Some(next);
+                    response = Reply::bulk(transfer::encode(&transfer.proof, image.clone())?);
+                    txn.put_cluster_record(&SEALED_DELTA, image)?;
+                } else {
+                    // Only this small tail runs in the ordered engine. The fence
+                    // and its retryable tail commit together before admitting writes.
+                    let tail = tokio::time::timeout(FINAL_BUDGET, async {
+                        let snapshot = Snapshot::open(db, FINAL_BUDGET).await?;
+                        let from = transfer.proof.position(next)?;
+                        let image = live_image(&snapshot, slot, Some((from, MAX_FINAL_LAG))).await;
+                        Ok::<_, LiveImageError>((snapshot.next(), image))
+                    })
+                    .await;
+                    let (position, delta) = match tail {
+                        Ok(Ok((position, Ok(delta)))) => (position, delta),
+                        Ok(Err(LiveImageError::Image(SlotImageError::Storage(error))))
+                        | Ok(Ok((_, Err(LiveImageError::Image(SlotImageError::Storage(error)))))) =>
+                        {
+                            return Err(error);
+                        }
+                        _ => return Ok(Reply::bulk(Bytes::from_static(RESTART))),
+                    };
+                    transfer.proof.next = position.next;
+                    transfer.phase = Phase::Sealed;
+                    transfer.from = Some(next);
+                    response = Reply::bulk(transfer::encode(&transfer.proof, delta.clone())?);
+                    txn.put_cluster_record(&SEALED_DELTA, delta)?;
+                }
             }
             Request::Store {
                 proof,
@@ -318,7 +413,8 @@ impl Cluster {
                     return Ok(denied());
                 }
                 if let Some(existing) = state.moves.get(&proof.slot) {
-                    if existing.phase != Phase::CatchingUp
+                    if existing.chunks.is_some()
+                        || existing.phase != Phase::CatchingUp
                         || !existing.proof.same_move(&proof)
                         || Some(existing.proof.next) != previous
                         || proof.next < existing.proof.next
@@ -354,8 +450,46 @@ impl Cluster {
                         proof,
                         phase,
                         from: None,
+                        chunks: None,
+                        checkpoint: None,
+                        delta_skip: 0,
                     },
                 );
+            }
+            Request::InstallDelta {
+                proof,
+                previous,
+                image,
+            } => {
+                let Some(transfer) = state.moves.get_mut(&proof.slot).filter(|transfer| {
+                    transfer.phase == Phase::CatchingUp
+                        && transfer.chunks.is_some()
+                        && transfer.proof.same_move(&proof)
+                        && (transfer.proof.next, transfer.delta_skip) == previous
+                        && proof.next >= previous.0
+                }) else {
+                    return Ok(denied());
+                };
+                let mut hidden = txn
+                    .hidden_slot(proof.slot)
+                    .await?
+                    .filter(|hidden| !hidden.reclaim)
+                    .ok_or(StorageError::Format)?;
+                let Some((kind, skip)) = delta_progress(&image) else {
+                    return Ok(denied());
+                };
+                if (proof.next, skip) < previous || kind == MORE && (proof.next, skip) == previous {
+                    return Ok(denied());
+                }
+                let ready = txn
+                    .apply_slot_delta(proof.slot, image, &mut hidden.counts)
+                    .await?;
+                txn.set_hidden_slot(hidden)?;
+                transfer.proof = proof;
+                transfer.delta_skip = skip;
+                if ready {
+                    transfer.phase = Phase::Prepared;
+                }
             }
             Request::Abort { slot, token } | Request::Discard { slot, token } => {
                 let Some(transfer) = state
@@ -367,6 +501,10 @@ impl Cluster {
                 };
                 if !transfer.proof.live {
                     return Ok(denied());
+                }
+                if transfer.chunks.is_some() && abort {
+                    Self::clear_chunk_export(&txn)?;
+                    checkpoint = Some((transfer.proof.id.clone(), transfer.checkpoint));
                 }
                 match (abort, transfer.phase) {
                     (true, Phase::Copying) => {}
@@ -386,6 +524,9 @@ impl Cluster {
         let sequence = txn.commit_at(now).await?;
         crate::wait_durable(db.subscribe(), sequence, crate::engine::WORK_BUDGET).await?;
         *self.state.write().unwrap() = state;
+        if let Some((transfer, id)) = checkpoint {
+            self.remove_copy_checkpoint(transfer, id);
+        }
         Ok(response)
     }
 }
@@ -419,8 +560,7 @@ impl Cluster {
         engine: &Engine,
         slot: u16,
         source: String,
-        prepare_only: bool,
-        abort: bool,
+        mode: ImportMode,
     ) -> Option<Reply> {
         let Ok(_permit) = self.importing.try_lock() else {
             return Some(retry());
@@ -432,6 +572,31 @@ impl Cluster {
         let Some(replication) = engine.replication.as_deref() else {
             return Some(tls_required());
         };
+        if existing
+            .as_ref()
+            .is_none_or(|transfer| transfer.chunks.is_some())
+        {
+            match self
+                .import_live_chunks(
+                    engine,
+                    slot,
+                    (&local, endpoint, &source),
+                    existing.clone(),
+                    mode,
+                )
+                .await?
+            {
+                LiveImport::Reply(reply) => return Some(reply),
+                LiveImport::Legacy => {}
+            }
+        }
+        let prepare_only = mode == ImportMode::Prepare;
+        let abort = mode == ImportMode::Abort;
+        if mode == ImportMode::Step {
+            return Some(Reply::error(
+                "ERR step requires a chunked live slot transfer",
+            ));
+        }
         let slot_text = slot.to_string();
         let mut staged = match existing.as_ref() {
             Some(transfer) if !transfer.proof.live => return Some(denied()),

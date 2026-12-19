@@ -3,10 +3,16 @@ use std::collections::BTreeSet;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use slatedb::DbReadOps;
 
+mod chunk;
+mod delta;
+pub(crate) use chunk::{MAX_CHUNK_BYTES, SlotCursor, StagePart, export_slot_chunk};
+pub(crate) use delta::{CAUGHT_UP, Delta, FINAL, MORE, delta_progress, export_delta};
+mod visibility;
+pub(crate) use visibility::{HiddenSlot, SlotCounts};
 mod live;
 pub(crate) use live::{LiveImageError, live_image, patch_image};
 
-use super::{Root, StorageError, Txn, Value, codec, slot_prefix};
+use super::{CHUNK_FORMAT_ID, Root, StorageError, Txn, Value, codec, slot_prefix};
 
 pub(crate) const MAX_BYTES: usize = crate::resp::MAX_REPLY - 4096;
 const MAX_ROWS: usize = 4096;
@@ -82,45 +88,55 @@ impl Txn {
             if count == 0 {
                 continue;
             }
-            let generation = root
+            if root
                 .generation()
-                .filter(|value| *value <= high_water)
-                .ok_or(StorageError::Format)?;
+                .is_none_or(|generation| generation > high_water)
+            {
+                return Err(StorageError::Format);
+            }
             for _ in 0..count {
                 let class = take(&mut image)?;
                 let suffix = take(&mut image)?;
                 let value = take(&mut image)?;
-                match class.as_ref() {
-                    [codec::FIELD] => {
-                        let mut row = codec::collection_key(codec::FIELD, 0, &key, generation);
-                        row.extend_from_slice(&suffix);
-                        self.put(row, value)?;
-                    }
-                    [codec::FIELD_DEADLINE] if matches!(root.value, Value::Hash { .. }) => {
-                        let (field, tail) = codec::decode_component(&suffix)?;
-                        let deadline = i64::from_be_bytes(
-                            value
-                                .as_ref()
-                                .try_into()
-                                .map_err(|_| StorageError::Format)?,
-                        );
-                        if !tail.is_empty() || deadline <= 0 {
-                            return Err(StorageError::Format);
-                        }
-                        self.change_hash_field_deadline_at(
-                            0,
-                            &key,
-                            generation,
-                            &field,
-                            None,
-                            Some(deadline),
-                        )?;
-                    }
-                    _ => return Err(StorageError::Format),
-                }
+                let [class] = class.as_ref() else {
+                    return Err(StorageError::Format);
+                };
+                self.install_slot_child(&key, &root, *class, &suffix, value)?;
             }
         }
         Ok(())
+    }
+
+    fn install_slot_child(
+        &self,
+        key: &[u8],
+        root: &Root,
+        class: u8,
+        suffix: &[u8],
+        value: Bytes,
+    ) -> Result<(), StorageError> {
+        let generation = root.generation().ok_or(StorageError::Format)?;
+        match class {
+            codec::FIELD => {
+                let mut row = codec::collection_key(class, 0, key, generation);
+                row.extend_from_slice(suffix);
+                self.put(row, value)
+            }
+            codec::FIELD_DEADLINE if matches!(root.value, Value::Hash { .. }) => {
+                let (field, tail) = codec::decode_component(suffix)?;
+                let deadline = i64::from_be_bytes(
+                    value
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| StorageError::Format)?,
+                );
+                if !tail.is_empty() || deadline <= 0 {
+                    return Err(StorageError::Format);
+                }
+                self.change_hash_field_deadline_at(0, key, generation, &field, None, Some(deadline))
+            }
+            _ => Err(StorageError::Format),
+        }
     }
 
     pub(crate) async fn remove_slot(&mut self, slot: u16) -> Result<(), StorageError> {

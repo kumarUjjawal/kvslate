@@ -6,7 +6,8 @@ Kvslate serves one store from one writer. The store is a SlateDB prefix on the l
 
 The connection decodes a bounded RESP frame and parses a typed command.
 One ordered engine runs data commands and maintenance. It samples time once for each data command.
-Commands use SlateDB snapshot transactions. Each command can read earlier committed writes while those writes wait for a flush.
+Commands use SlateDB snapshots. A standalone `GET` in the default scope can use a read-only snapshot. Other data commands use snapshot transactions.
+Each command can read earlier committed writes while those writes wait for a flush.
 
 ```mermaid
 flowchart LR
@@ -133,7 +134,7 @@ If a subscriber queue becomes full, Kvslate disconnects that subscriber.
 | Connection | 128 concurrent connections. One command or one group of up to 16 pipelined commands per connection. |
 | Request and reply | 1 MiB and 1,024 arguments per request. The standard reply limit is 2 MiB. |
 | Collection snapshots | Two reads can use the large budget at the same time. The large budget allows 131,072 rows and up to 16 MiB each for temporary data and the encoded reply. |
-| Engine admission | 64 commands or groups and 8 MiB of request frames in total. Up to 64 commands can belong to groups that wait or run. |
+| Engine admission | 64 commands or groups and 8 MiB of request frames in total. Groups can reserve up to 128 reply slots. |
 | Blocked requests | 32 parked requests and 8 MiB total. Each request can use up to 32 keys. |
 | Transaction | 128 queued commands and 1 MiB of frames. Up to 256 watched keys and 1 MiB of key bytes. |
 | Time | Two seconds for a socket write. Ten seconds each for admission, engine work, and durability. |
@@ -142,6 +143,8 @@ If a subscriber queue becomes full, Kvslate disconnects that subscriber.
 If the engine has no admission capacity, a connection waits for up to 10 seconds.
 Each connection can wait with one command or one group. A replica receiver can also wait for one admission.
 The connection keeps the waiting command and input that it already received.
+If a group has no reply slots, its connection waits with its buffered frames.
+This wait uses the same admission deadline.
 If the deadline passes for a data command, Kvslate returns a retry error before it runs the command.
 
 For the collection snapshot commands, the ordered engine selects one read-only snapshot.
@@ -204,13 +207,38 @@ The operator installs a full slot map before the primary serves clients.
 A durable local record binds the node ID, topology version, and ownership epoch.
 The session rejects commands for a different primary and commands that use more than one slot.
 The ordered engine commits the slot index together with the affected roots. This rule also applies to expiry changes.
+For slot enumeration, the engine captures a snapshot and command time in order.
+The read worker scans the selected slot and checks deadlines at that time.
+The count uses a streaming scan.
+The key list also has the standard reply size limit.
 
-An offline transfer fences writes on the source and stages a bounded image on the target.
-Then it releases the old ownership before it activates the new owner.
-A live transfer copies a durable slot snapshot while the source serves writes.
-The target catches up from the durable change stream of the source.
-Then the source fences the final changes before it releases ownership.
-The two transfer types accept a slot image of at most 4,096 rows and less than 2 MiB.
+An offline transfer fences writes to the slot on the source.
+A durable fence and the pause to physical expiry cleanup keep the slot rows stable across requests and restarts.
+The source uses a bounded scan outside the ordered engine to read each part.
+The scan reads the slot index and root rows in key order.
+If the root scan finds a key that is outside the slot, it seeks to the next key in the slot index.
+The ordered engine saves the source scan position before it sends the part.
+On the target, one commit saves the part, its visibility record, and its copy position.
+The source releases ownership only after the target saves the last part.
+One commit hides the source keys and changes the slot owner.
+Then one commit activates the target and shows its keys.
+The source removes its hidden rows in bounded background steps.
+The change stream includes the visibility records so that replicas can hide the same keys.
+
+A standard copy part uses a maximum of 512 rows and a 512 KiB work budget.
+If one row exceeds this budget, the source can send that row in a part of up to 4 MiB.
+The source holds one scan and a maximum of two encoded pending replies.
+The target stages one part at a time.
+Cluster metadata and SlateDB caches have separate limits.
+A live transfer uses the same part reader and writer.
+The source pins a durable checkpoint while it serves writes.
+The target saves the copy position and the change position with the data.
+A change record can continue in the next part.
+The target keeps all staged data hidden during catch-up.
+If the final change tail fits the fence budget, the source saves the tail and fences writes.
+Then the source can release ownership after the target durably applies the tail.
+For the final tail, the engine reads a maximum of eight change records, examines at most 128 effects, and uses a 256 KiB work budget and a 250 ms read deadline.
+If the tail exceeds a limit, writes continue and the target catches up again.
 
 During the TLS replication handshake, each shard replica makes sure that its topology binding is correct.
 The installed image of the replica includes the slot index.

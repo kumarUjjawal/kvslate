@@ -8,7 +8,9 @@ mod random_keys;
 pub(crate) use random_keys::Samples;
 mod slot_image;
 pub(crate) use slot_image::{
-    ImageError as SlotImageError, LiveImageError, live_image, patch_image,
+    CAUGHT_UP, Delta, FINAL, HiddenSlot, ImageError as SlotImageError, LiveImageError,
+    MAX_CHUNK_BYTES, MORE, SlotCounts, SlotCursor, StagePart, delta_progress, export_delta,
+    export_slot_chunk, live_image, patch_image,
 };
 
 use bytes::Bytes;
@@ -24,6 +26,7 @@ use std::time::Duration;
 
 pub(crate) use codec::{HashDeadlines, Root, Value, live_hash_count, update_hash_deadline};
 
+pub(crate) const CHUNK_FORMAT_ID: u8 = 23;
 pub(crate) const RESTORE_IN_PROGRESS: [u8; 2] = [1, 2];
 pub(crate) const FORMAT: [u8; 2] = [1, 0];
 const EPOCH_FORMAT: u8 = 10;
@@ -118,6 +121,8 @@ pub(crate) fn known_format(marker: &[u8]) -> bool {
                         | crate::cluster::FORMAT_ID
                         | crate::cluster::TRANSFER_FORMAT_ID
                         | crate::cluster::LIVE_TRANSFER_FORMAT_ID
+                        | crate::cluster::LIVE_CHUNKS_FORMAT_ID
+                        | CHUNK_FORMAT_ID
                 )
             })
             && marker.windows(2).all(|pair| pair[0] < pair[1]))
@@ -264,6 +269,10 @@ impl Txn {
         let mut txn = Self::begin(db)?;
         txn.read_only = true;
         Ok(txn)
+    }
+
+    pub(crate) fn cluster_index_enabled(&self) -> bool {
+        self.slot_index
     }
 
     pub(crate) fn enable_slot_index(&mut self) {
@@ -888,49 +897,63 @@ impl Txn {
         slot: u16,
         count: Option<usize>,
         now: i64,
+        scan_slots: &tokio::sync::Semaphore,
     ) -> Result<crate::resp::Reply, StorageError> {
         use crate::resp::{MAX_REPLY, Reply};
-        const ROW_LIMIT: usize = 4096;
+
         let mut keys = Vec::new();
-        if count == Some(0) {
-            return Ok(Reply::Array(keys));
+        if count == Some(0) || self.hidden_slot(slot).await?.is_some() {
+            return Ok(count.map_or(Reply::Integer(0), |_| Reply::Array(keys)));
         }
-        let mut scan = self.scan_components(slot_prefix(slot), None).await?;
+        let prefix = slot_prefix(slot);
+        let options = ScanOptions::default().with_read_ahead_bytes(32 * 1024);
+        let mut scan = self
+            .inner
+            .scan_prefix_with_options(prefix.as_slice(), .., &options)
+            .await?;
         let mut live = 0;
         let mut bytes = 16;
-        let mut scanned_bytes = 0;
-        for row in 0..=ROW_LIMIT {
-            let Some((key, encoded, deadline)) = scan.next().await? else {
-                return Ok(match count {
-                    Some(_) => Reply::Array(keys),
-                    None => Reply::Integer(live),
-                });
-            };
-            scanned_bytes += encoded.len() + deadline.len() + 3;
-            if row == ROW_LIMIT || scanned_bytes > MAX_REPLY {
-                break;
+        let mut examined = 0;
+        let mut _permit = None;
+        while let Some(row) = scan.next().await? {
+            if examined == 128 {
+                _permit = Some(
+                    scan_slots
+                        .acquire()
+                        .await
+                        .expect("key scan slots remain open"),
+                );
             }
-            let visible = match deadline.as_ref() {
-                [] => true,
-                value => {
-                    now <= i64::from_be_bytes(value.try_into().map_err(|_| StorageError::Format)?)
+            examined += 1;
+            if !row.value.is_empty()
+                && now
+                    > i64::from_be_bytes(
+                        row.value
+                            .as_ref()
+                            .try_into()
+                            .map_err(|_| StorageError::Format)?,
+                    )
+            {
+                continue;
+            }
+            live += 1;
+            if let Some(count) = count {
+                let (key, tail) = codec::decode_component(&row.key[prefix.len()..])?;
+                if !tail.is_empty() {
+                    return Err(StorageError::Format);
                 }
-            };
-            if visible {
-                live += 1;
-                if let Some(count) = count {
-                    bytes += key.len() + 16;
-                    if bytes > MAX_REPLY {
-                        return Ok(crate::keyspace::reply_limit());
-                    }
-                    keys.push(Reply::bulk(key));
-                    if keys.len() == count {
-                        return Ok(Reply::Array(keys));
-                    }
+                let digits = key.len().max(1).ilog10() as usize + 1;
+                bytes += key.len() + digits + 5;
+                if bytes > MAX_REPLY {
+                    break;
+                }
+                keys.push(Reply::bulk(key));
+                if keys.len() == count {
+                    break;
                 }
             }
         }
-        Ok(Reply::error("ERR Kvslate slot scan work limit"))
+        Ok(count.map_or(Reply::Integer(live), |_| Reply::Array(keys)))
     }
 
     pub(crate) async fn scan_roots(

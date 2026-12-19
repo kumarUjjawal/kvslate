@@ -5,7 +5,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use super::{Root, StorageError, Txn, codec};
+use super::{HiddenSlot, Root, StorageError, Txn, codec};
 use crate::resp::MAX_REPLY;
 
 const SAMPLE: u8 = 0x11;
@@ -76,6 +76,14 @@ impl Txn {
         epoch: u64,
         now: i64,
     ) -> Result<Option<Bytes>, StorageError> {
+        let hidden = if self.slot_index {
+            self.hidden_slots().await?
+        } else {
+            Vec::new()
+        };
+        if self.slot_visibility_has_no_keys(epoch, &hidden).await? {
+            return Ok(None);
+        }
         let indexed = self.sample_ready(epoch).await?;
         let from = codec::deadline_bytes(now);
         let start = if indexed {
@@ -114,9 +122,12 @@ impl Txn {
                 let suffix = row.key.slice(prefix.len()..);
                 let eligible = indexed || Root::decode(row.value)?.is_live(now);
                 if eligible {
-                    sample += 1;
-                    if random.hash_one(sample).is_multiple_of(sample) {
-                        selected = Some(sample_name(&suffix, indexed)?);
+                    let name = sample_name(&suffix, indexed)?;
+                    if !hidden.iter().any(|hidden| hidden.contains(&name)) {
+                        sample += 1;
+                        if random.hash_one(sample).is_multiple_of(sample) {
+                            selected = Some(name);
+                        }
                     }
                 }
                 last = Some(suffix);
@@ -133,15 +144,30 @@ impl Txn {
 
 // The indexed path reads names and visibility bounds without loading root values.
 pub(crate) struct KeyNames {
-    rows: DbIterator,
+    rows: Option<DbIterator>,
     prefix_len: usize,
     indexed: bool,
     now: i64,
+    hidden: Vec<HiddenSlot>,
 }
 
 impl Txn {
     pub(crate) async fn scan_key_names(&self, now: i64) -> Result<KeyNames, StorageError> {
         let epoch = self.epoch();
+        let hidden = if self.slot_index {
+            self.hidden_slots().await?
+        } else {
+            Vec::new()
+        };
+        if self.slot_visibility_has_no_keys(epoch, &hidden).await? {
+            return Ok(KeyNames {
+                rows: None,
+                prefix_len: 0,
+                indexed: false,
+                now,
+                hidden,
+            });
+        }
         let indexed = self.sample_index_exists(epoch).await?;
         let prefix = codec::row_prefix(if indexed { SAMPLE } else { codec::ROOT }, epoch);
         let from = codec::deadline_bytes(now);
@@ -155,22 +181,27 @@ impl Txn {
             .scan_prefix_with_options(&prefix, (start, Unbounded), &KEY_NAMES_SCAN)
             .await?;
         Ok(KeyNames {
-            rows,
+            rows: Some(rows),
             prefix_len: prefix.len(),
             indexed,
             now,
+            hidden,
         })
     }
 }
 
 impl KeyNames {
     pub(crate) async fn next(&mut self) -> Result<Option<(Option<Bytes>, usize)>, StorageError> {
-        let Some(row) = self.rows.next().await? else {
+        let Some(rows) = &mut self.rows else {
+            return Ok(None);
+        };
+        let Some(row) = rows.next().await? else {
             return Ok(None);
         };
         let bytes = row.key.len() + row.value.len();
         let key = if self.indexed || Root::decode(row.value)?.is_live(self.now) {
-            Some(sample_name(&row.key[self.prefix_len..], self.indexed)?)
+            let name = sample_name(&row.key[self.prefix_len..], self.indexed)?;
+            (!self.hidden.iter().any(|hidden| hidden.contains(&name))).then_some(name)
         } else {
             None
         };
