@@ -24,6 +24,7 @@ pub trait Host {
 pub struct Hosts<'a> {
     pub config: &'a Path,
     pub targets: &'a [Target],
+    pub shard: Option<&'a str>,
     pub children: HashMap<Uuid, Child>,
 }
 
@@ -41,7 +42,8 @@ impl Host for Hosts<'_> {
                     .map_err(|_| "cannot read writer environment")?;
                 let environment: HashMap<String, String> =
                     serde_json::from_slice(&input).map_err(|_| "invalid writer environment")?;
-                let child = Command::new(binary)
+                let mut command = Command::new(binary);
+                command
                     .env_clear()
                     .envs(environment)
                     .env("KVSLATE_FAILOVER_CONFIG", self.config)
@@ -50,7 +52,13 @@ impl Host for Hosts<'_> {
                     .arg(ticket.to_string())
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Some(shard) = self.shard {
+                    command.env("KVSLATE_FAILOVER_SHARD", shard);
+                } else {
+                    command.env_remove("KVSLATE_FAILOVER_SHARD");
+                }
+                let child = command
                     .spawn()
                     .map_err(|_| "cannot start local writer process")?;
                 self.children.insert(ticket, child);

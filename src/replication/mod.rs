@@ -83,6 +83,10 @@ impl Default for Link {
 
 pub(crate) enum Job {
     Follow(Endpoint, Uuid),
+    Retarget {
+        endpoint: Endpoint,
+        generation: Uuid,
+    },
     Promote,
     Fence(Uuid),
     Begin(Uuid),
@@ -219,9 +223,31 @@ impl Replication {
         loop {
             let mode = config.borrow_and_update().mode.clone();
             if let Mode::Replica(follow) = mode {
+                let cluster = engine.cluster.as_deref();
+                if let Some(endpoint) = cluster
+                    .and_then(|cluster| cluster.managed_primary())
+                    .filter(|endpoint| *endpoint != follow.endpoint)
+                {
+                    if let Err(error) = self.retarget(&engine, &follow, endpoint).await {
+                        self.set_link("connect", error, false);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    continue;
+                }
                 let generation = follow.generation;
+                let moved = async {
+                    match cluster {
+                        Some(cluster) => cluster.wait_primary_move(&follow.endpoint).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let outcome = tokio::select! {
+                    biased;
                     _ = config.wait_for(|s| !matches!(&s.mode, Mode::Replica(f) if f.generation == generation)) => continue,
+                    () = moved => {
+                        self.set_link("connect", "", false);
+                        continue;
+                    },
                     result = wire::follow(&self, &engine, &follow, port) => result,
                 };
                 self.set_link("connect", outcome.err().unwrap_or(""), false);
@@ -230,6 +256,34 @@ impl Replication {
                 return;
             }
         }
+    }
+
+    async fn retarget(
+        &self,
+        engine: &Engine,
+        follow: &Follow,
+        endpoint: Endpoint,
+    ) -> Result<(), &'static str> {
+        let binding = engine
+            .cluster
+            .as_ref()
+            .and_then(|cluster| cluster.follow_binding(&endpoint))
+            .ok_or("published replication endpoint changed")?;
+        if self.probe(&endpoint, Some(&binding)).await? != follow.source {
+            return Err("published upstream node identity changed");
+        }
+        let job = Job::Retarget {
+            endpoint,
+            generation: follow.generation,
+        };
+        if engine
+            .execute(crate::engine::Job::Replication(job), 0)
+            .await
+            != Some(Reply::Simple("OK"))
+        {
+            return Err("published replication endpoint was superseded");
+        }
+        Ok(())
     }
 
     pub(crate) async fn execute(&self, db: &Db, job: Job) -> Result<(Reply, bool), StorageError> {
@@ -262,6 +316,20 @@ impl Replication {
                 });
                 self.set_link("connect", "", false);
                 reload = true;
+            }
+            Job::Retarget {
+                endpoint,
+                generation,
+            } => {
+                let Mode::Replica(follow) = &mut state.mode else {
+                    return Ok((superseded(), false));
+                };
+                if follow.generation != generation || follow.proof {
+                    return Ok((superseded(), false));
+                }
+                follow.endpoint = endpoint;
+                follow.generation = Uuid::new_v4();
+                self.set_link("connect", "", false);
             }
             Job::Promote => match &state.mode {
                 Mode::Primary => return Ok((success, false)),
@@ -333,7 +401,9 @@ impl Replication {
                             success = Reply::Simple("MORE");
                         }
                     }
-                    Job::Rows(_, rows) if follow.cursor.is_none() => store::apply(&txn, rows)?,
+                    Job::Rows(_, rows) if follow.cursor.is_none() => {
+                        store::apply(&txn, rows).await?
+                    }
                     Job::Finish(_, cursor) if follow.cursor.is_none() => {
                         follow.cursor = Some(cursor);
                         self.full_syncs
@@ -353,7 +423,7 @@ impl Replication {
                         if follow.proof {
                             return Ok((superseded(), false));
                         }
-                        store::apply(&txn, rows)?;
+                        store::apply(&txn, rows).await?;
                         let next = start.next.checked_add(1).ok_or(StorageError::Format)?;
                         follow.cursor = Some(Position { next, ..start });
                         reload = true;

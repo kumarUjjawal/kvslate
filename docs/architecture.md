@@ -243,7 +243,7 @@ If the tail exceeds a limit, writes continue and the target catches up again.
 During the TLS replication handshake, each shard replica makes sure that its topology binding is correct.
 The installed image of the replica includes the slot index.
 
-Cluster mode does not support ASK redirects, failover of a cluster shard, or search.
+Cluster mode does not support ASK redirects or search.
 The [cluster commands](commands/cluster.md) page gives the setup and limits.
 
 ## Failover
@@ -255,7 +255,12 @@ Then it starts a new writer on the same prefix, or it promotes a warm replica.
 The storage fence stops the old writer.
 Clients use one stable endpoint and do not connect to the writers directly.
 
-The [standalone failover](commands/failover.md) page gives the setup steps.
+Cluster shard failover uses the same supervisor, lease, and storage fence.
+Each primary in a fixed topology has its own supervisor lease.
+After the replacement proves that it can write, the supervisor publishes its address and advances the shared version in one journal update.
+Cluster peers read the new version and send `MOVED` to the replacement.
+
+The [failover](commands/failover.md) page gives the setup steps.
 
 ## Failure and recovery
 

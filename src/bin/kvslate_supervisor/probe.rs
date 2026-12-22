@@ -1,4 +1,4 @@
-use kvslate::failover::{Config, Result, Target};
+use kvslate::failover::{Config, Journal, Result, Target};
 use redis::{Value, cmd};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -23,6 +23,7 @@ pub struct Probe {
     password: Option<Vec<u8>>,
     operator_password: Option<Vec<u8>>,
     key: String,
+    assignment: Option<(i64, Option<Uuid>)>,
     pub timeout: Duration,
 }
 
@@ -51,9 +52,21 @@ impl Probe {
             connector,
             password,
             operator_password,
-            key: format!("__kvslate:failover:{}", config.deployment),
+            key: match &config.shard {
+                Some(shard) => shard.probe_key(&config.deployment)?,
+                None => format!("__kvslate:failover:{}", config.deployment),
+            },
+            assignment: None,
             timeout: Duration::from_millis(config.probe_timeout_ms),
         })
+    }
+
+    pub async fn refresh(&mut self, config: &Config, journal: &Journal) -> Result<()> {
+        if let Some((assignment, key)) = journal.probe_assignment(config, self.assignment).await? {
+            self.assignment = Some(assignment);
+            self.key = key;
+        }
+        Ok(())
     }
 
     async fn connect(

@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err("KVSLATE_LISTEN must be a loopback address or use authenticated TLS".into());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let managed = match args.as_slice() {
+    let mut managed = match args.as_slice() {
         [mode, ticket] if mode == "managed-launch" => {
             Some(kvslate::failover::Managed::claim(uuid::Uuid::parse_str(ticket)?).await?)
         }
@@ -71,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
     match args.as_slice() {
-        [] => {}
+        [] => kvslate::failover::reject_unmanaged_shard(store.as_ref(), &prefix).await?,
         _ if managed.is_some() => {}
         [mode] if mode == "inventory" => {
             println!("{}", kvslate::operations::inventory(store, prefix).await?);
@@ -92,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             return Ok(());
         }
         [mode] if mode == "checkpoint" => {
+            kvslate::failover::reject_unmanaged_shard(store.as_ref(), &prefix).await?;
             println!("{}", kvslate::operations::checkpoint(store, prefix).await?);
             return Ok(());
         }
@@ -135,6 +136,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some("1") => true,
         _ => return Err("KVSLATE_CLUSTER must be 0 or 1".into()),
     };
+    let control = match &mut managed {
+        Some(launch) => launch.cluster.take(),
+        None => optional_env("KVSLATE_CLUSTER_FAILOVER_CONFIG")?
+            .map(|file| {
+                let node = std::env::var("KVSLATE_CLUSTER_NODE_ID")?;
+                kvslate::failover::ClusterControl::peer(std::path::Path::new(&file), node, address)
+            })
+            .transpose()?,
+    };
+    if control.is_some() && !cluster_enabled
+        || managed.is_some() && cluster_enabled && control.is_none()
+    {
+        return Err(
+            "managed cluster launch requires shard failover configuration and KVSLATE_CLUSTER=1"
+                .into(),
+        );
+    }
     let capture_enabled = match optional_env("KVSLATE_CHANGE_CAPTURE")?.as_deref() {
         None | Some("0") => false,
         Some("1") => true,
@@ -155,15 +173,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .transpose()?
         .unwrap_or(0);
     let stop_context = match &managed {
-        Some(launch) => launch.stop_context(),
-        None => kvslate::failover::StopContext::standalone(
+        Some(launch) if control.is_none() => Some(launch.stop_context()),
+        Some(_) => None,
+        None => Some(kvslate::failover::StopContext::standalone(
             store.clone(),
             match &backend {
                 Backend::Local(directory) => Some(directory.clone()),
                 Backend::S3(_) => None,
             },
             prefix.clone(),
-        ),
+        )),
     };
     let mut settings = Settings {
         flush_interval: Some(Duration::from_millis(flush)),
@@ -201,8 +220,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let db = Arc::new(tokio::time::timeout(Duration::from_secs(60), builder.build()).await??);
     kvslate::server::initialize(&db).await?;
-    let cluster =
-        kvslate::server::configure_cluster_with_store(&db, cluster_enabled, prefix, store).await?;
+    let cluster = match control {
+        Some(control) => {
+            let replication = optional_env("KVSLATE_REPLICATION")?.as_deref() == Some("1");
+            Some(control.open(&db, prefix, store, replication).await?)
+        }
+        None => {
+            kvslate::server::configure_cluster_with_store(&db, cluster_enabled, prefix, store)
+                .await?
+        }
+    };
     let replication = kvslate::server::configure_replication(
         db.clone(),
         capture_enabled,
@@ -250,7 +277,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             capture,
             replication,
             cluster,
-            stop_context: Some(stop_context),
+            stop_context,
         },
         shutdown(),
     )

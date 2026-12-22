@@ -885,13 +885,18 @@ pub(crate) fn is_data_row(key: &[u8]) -> bool {
 }
 
 pub(crate) fn data_format(marker: Bytes) -> Bytes {
-    if !marker.contains(&FORMAT_ID) && !marker.contains(&crate::replication::FORMAT_ID) {
+    const LOCAL: [u8; 3] = [
+        FORMAT_ID,
+        crate::replication::FORMAT_ID,
+        crate::cluster::failover::FORMAT_ID,
+    ];
+    if !marker.iter().any(|id| LOCAL.contains(id)) {
         return marker;
     }
     let mut ids: Vec<_> = marker
         .iter()
         .copied()
-        .filter(|&id| id != FORMAT_ID && id != crate::replication::FORMAT_ID)
+        .filter(|id| !LOCAL.contains(id))
         .collect();
     match ids.as_mut_slice() {
         [] => ids.push(1),

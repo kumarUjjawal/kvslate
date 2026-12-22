@@ -16,7 +16,7 @@ To get the supported names from the server, send `COMMAND`.
 | [Connection and administration](connection.md) | Authentication, client control, transactions, and diagnostics |
 | [Cluster](cluster.md) | Slot routing, discovery, slot transfers, shard replicas, and sharded Pub/Sub |
 | [Replication](replication.md) | Read-only replicas, acknowledgments, and supervised promotion |
-| [Standalone failover](failover.md) | A supervisor that replaces a failed standalone writer behind one stable endpoint |
+| [Failover](failover.md) | A supervisor that replaces a failed standalone writer or primaries in a fixed cluster topology |
 | [Pub/Sub](pubsub.md) | Channel and pattern subscriptions and messages |
 | [Lua scripting](scripting.md) | Atomic scripts and durable function libraries |
 | [Search](search.md) | TAG and NUMERIC queries over hashes and JSON documents |

@@ -2,6 +2,8 @@
 
 ## Configure the nodes
 
+If you use a fixed cluster topology and need automatic primary recovery, use the [shard failover procedure](failover.md#cluster-shard-failover) to configure all nodes. The procedures below use operator-managed topology.
+
 1. Set `KVSLATE_CLUSTER=1` on each node.
 2. Configure an operator password on each node.
 3. Give each primary a separate, empty storage prefix.
@@ -85,6 +87,7 @@ If cluster mode and replication are off, `SPUBLISH` sends a message to local sha
 4. As the operator, send `REPLICAOF host port` to the replica. Use the IP address and port that the topology gives for the primary.
 
 The source verifies both cluster IDs before it sends data.
+If the supervisor replaces the primary on the same prefix, a configured replica follows its published address. The replica verifies the replication identity and tries to resume from its durable position.
 
 `READONLY` lets this connection read the slots of its shard from the replica of the shard. A replica can return `LOADING` until it installs a snapshot. After a disconnect, a replica can read its last applied state.
 
@@ -94,6 +97,10 @@ Cluster nodes reject standalone promotion and fencing. Topology replies contain 
 
 ## Offline slot transfer
 
+If you supervise all primaries, use the same transfer commands. Start a transfer after all handoffs finish. The journal reserves one transfer at a time. After activation, it publishes the next version with the new owner. Wait for the nodes to show this version. To abort before source release, send the abort form of `IMPORT` to the target. If a writer fails during an offline transfer or a transfer abort, the supervisor waits until it finishes.
+
+The single-shard failover profile refuses slot transfers.
+
 An offline slot transfer pauses writes to the slot for the full copy. Replicas keep their primaries.
 
 Do only one transfer at a time. Finish one transfer before you start the next transfer.
@@ -101,7 +108,7 @@ Do only one transfer at a time. Finish one transfer before you start the next tr
 1. Enable TLS replication on the two primaries of the transfer.
 2. Send `CLUSTERX MIGRATE slot target-id` to the source.
 3. Send `CLUSTERX IMPORT slot source-id` to the target.
-4. Send the updated slot map and the next version to the remaining nodes with `CLUSTERX SETNODES`.
+4. If the operator manages the topology, send the updated slot map and the next version to the remaining nodes with `CLUSTERX SETNODES`. If the supervisor manages the topology, wait for the nodes to see the published version.
 5. Before you direct replica reads to the changed shard, use `WAIT` to make sure that the replicas caught up.
 
 After step 2, the source durably fences writes to the slot. The source can still serve reads from the slot. Other slots continue to serve writes.
@@ -159,7 +166,7 @@ To pause writes for the full copy, use the offline slot transfer.
 
 1. Send `CLUSTERX MIGRATE slot target-id LIVE` to the source. The source records the transfer and continues to serve the slot.
 2. Send `CLUSTERX IMPORT slot source-id LIVE` to the target.
-3. Send the next topology version to the remaining nodes.
+3. If the operator manages the topology, send the next version to the remaining nodes. If the supervisor manages the topology, wait for the nodes to see the published version.
 4. Use `WAIT` to make sure that the replicas caught up.
 
 After step 2, the target copies a durable snapshot, catches up, and requests a final fence. Before the target activates the slot, the source stops writes to the slot. Clients can receive `TRYAGAIN` during the handoff. Then the source redirects with `MOVED`.
@@ -168,6 +175,10 @@ To copy or catch up without a request for the final fence, send `CLUSTERX IMPORT
 To copy or apply one part at a time, send `CLUSTERX IMPORT slot source-id LIVE STEP`.
 If more work is necessary, the reply is `CONTINUE`.
 After activation, the reply is `OK`.
+
+If a primary fails during a live transfer in a supervised cluster, wait for the replacement. Send the same import command to the current target. Use the same source node ID. The transfer uses the existing copy position, change position, and cutover state.
+
+On supervised primaries, `LIVE STEP` can return `CONTINUE` after it saves the final part. Send the same command again to release and activate the slot.
 
 The live and offline copies use the same part limits.
 A node keeps a checkpoint for the live copy so that the copy can continue after a restart.

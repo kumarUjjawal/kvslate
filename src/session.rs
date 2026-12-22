@@ -529,6 +529,13 @@ impl Session {
         engine: &Engine,
         pipeline: Option<&mut Pipeline>,
     ) -> Option<(Reply, bool)> {
+        if engine
+            .cluster
+            .as_ref()
+            .is_some_and(|cluster| !cluster.admitted())
+        {
+            return None;
+        }
         self.cluster_route = None;
         self.traffic().commands.fetch_add(1, Relaxed);
         self.suppress_reply = !matches!(self.reply_mode, ReplyMode::On);
@@ -1086,17 +1093,37 @@ impl Session {
                 "ERR cluster control is unavailable inside MULTI",
             ));
         }
+        if self.is_operator()
+            && engine.cluster.as_ref().is_some_and(|cluster| {
+                cluster.fixed_topology() && !cluster.allows_supervised_transfers()
+            })
+            && matches!(
+                request,
+                Ok(CommandMode::Import { .. }
+                    | CommandMode::Release { .. }
+                    | CommandMode::FetchChunk(_)
+                    | CommandMode::LiveRead(_)
+                    | CommandMode::LiveImport { .. })
+            )
+        {
+            return Some(crate::cluster::fixed_topology_error());
+        }
         match request {
             Ok(CommandMode::Inspect(request)) => engine.execute(Job::Cluster(request), size).await,
             Ok(CommandMode::Manage(request)) if self.is_operator() => {
                 engine.execute(Job::Cluster(request), size).await
             }
             Ok(CommandMode::Import { slot, source, mode }) if self.is_operator() => {
-                engine
-                    .cluster
-                    .as_ref()?
-                    .import(engine, slot, source, mode)
-                    .await
+                let cluster = engine.cluster.as_ref()?;
+                if cluster.allows_supervised_transfers()
+                    && mode == crate::cluster::transfer::ImportMode::Abort
+                {
+                    return cluster
+                        .abort_supervised_import(engine, slot, &source, false)
+                        .await;
+                }
+                let reply = cluster.import(engine, slot, source, mode).await;
+                cluster.publish_import(slot, reply).await
             }
             Ok(CommandMode::FetchChunk(request)) if self.is_operator() => {
                 engine.cluster.as_ref()?.fetch_chunk(engine, request).await
@@ -1105,11 +1132,16 @@ impl Session {
                 Some(engine.cluster.as_ref()?.live_read(request).await)
             }
             Ok(CommandMode::LiveImport { slot, source, mode }) if self.is_operator() => {
-                engine
-                    .cluster
-                    .as_ref()?
-                    .live_import(engine, slot, source, mode)
-                    .await
+                let cluster = engine.cluster.as_ref()?;
+                if cluster.allows_supervised_transfers()
+                    && mode == crate::cluster::transfer::ImportMode::Abort
+                {
+                    return cluster
+                        .abort_supervised_import(engine, slot, &source, true)
+                        .await;
+                }
+                let reply = cluster.live_import(engine, slot, source, mode).await;
+                cluster.publish_import(slot, reply).await
             }
             Ok(CommandMode::Release { slot, id }) if self.is_operator() => {
                 engine

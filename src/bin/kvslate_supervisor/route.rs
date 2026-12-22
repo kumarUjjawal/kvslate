@@ -1,5 +1,8 @@
-use kvslate::failover::{Config, Journal, Result, RouteState, Step, StopPhase, now_ms};
-use std::time::Duration;
+use kvslate::failover::{
+    ClusterPublication, Config, Journal, Result, RouteState, SHARD_GRANT, ShardConfig, Step,
+    StopPhase, now_ms,
+};
+use std::time::{Duration, Instant};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
@@ -12,7 +15,7 @@ use uuid::Uuid;
 pub trait Route {
     async fn inspect(&self) -> Result<RouteState>;
     async fn withdraw(&self, owner: Uuid, operation: Uuid, expected: u64) -> Result<()>;
-    async fn close_sessions(&self, operation: Uuid) -> Result<bool>;
+    async fn close_sessions(&mut self, owner: Uuid, operation: Uuid) -> Result<bool>;
     async fn publish(
         &self,
         owner: Uuid,
@@ -22,12 +25,26 @@ pub trait Route {
     ) -> Result<()>;
 }
 
-pub struct TcpRoute<'a>(pub &'a Journal);
+pub struct JournalRoute<'a> {
+    journal: &'a Journal,
+    shard: Option<&'a ShardConfig>,
+    withdrawal: Option<(Uuid, Instant)>,
+}
 
-impl Route for TcpRoute<'_> {
+impl<'a> JournalRoute<'a> {
+    pub fn new(journal: &'a Journal, shard: Option<&'a ShardConfig>) -> Self {
+        Self {
+            journal,
+            shard,
+            withdrawal: None,
+        }
+    }
+}
+
+impl Route for JournalRoute<'_> {
     async fn inspect(&self) -> Result<RouteState> {
         Ok(self
-            .0
+            .journal
             .read()
             .await?
             .ok_or("failover route is uninitialized")?
@@ -38,12 +55,42 @@ impl Route for TcpRoute<'_> {
         self.apply(owner, operation, expected, None).await
     }
 
-    async fn close_sessions(&self, operation: Uuid) -> Result<bool> {
+    async fn close_sessions(&mut self, owner: Uuid, operation: Uuid) -> Result<bool> {
         let route = self.inspect().await?;
-        if route.operation != operation || route.target.is_some() {
-            return Err("withdrawal generation changed".into());
+        check_withdrawn(&route, operation)?;
+        if route.acknowledged || self.shard.is_none() {
+            return Ok(route.acknowledged);
         }
-        Ok(route.acknowledged)
+        // A successor can wait again. No grant based on a read started
+        // before withdrawal can still be valid after this interval.
+        if self.withdrawal.is_none_or(|(id, _)| id != operation) {
+            self.withdrawal = Some((operation, Instant::now()));
+        }
+        if self
+            .withdrawal
+            .is_some_and(|(_, observed)| observed.elapsed() < SHARD_GRANT)
+        {
+            return Ok(false);
+        }
+        self.journal
+            .change(|state| {
+                if !state.owns(owner) {
+                    return Err("supervisor lease lost".into());
+                }
+                check_withdrawn(&state.route, operation)?;
+                let op = state.pending.as_ref().ok_or("no pending withdrawal")?;
+                if op.id != operation
+                    || op.step != Step::Withdraw
+                    || op.paused.is_some()
+                    || state.route.generation != route.generation
+                {
+                    return Err("withdrawal intent changed".into());
+                }
+                state.route.acknowledged = true;
+                Ok(true)
+            })
+            .await?;
+        Ok(true)
     }
 
     async fn publish(
@@ -57,7 +104,7 @@ impl Route for TcpRoute<'_> {
     }
 }
 
-impl TcpRoute<'_> {
+impl JournalRoute<'_> {
     async fn apply(
         &self,
         owner: Uuid,
@@ -65,8 +112,8 @@ impl TcpRoute<'_> {
         expected: u64,
         target: Option<usize>,
     ) -> Result<()> {
-        self.0
-            .change(|state| {
+        self.journal
+            .change_with_version(|state, shared_version| {
                 if !state.owns(owner) {
                     return Err("supervisor lease lost".into());
                 }
@@ -95,13 +142,23 @@ impl TcpRoute<'_> {
                             && target == op.to.target => {}
                     _ => return Err("invalid route transition".into()),
                 }
+                let generation = expected
+                    .checked_add(1)
+                    .ok_or("route generation exhausted")?;
+                if let Some((shard, target)) = self.shard.zip(target) {
+                    let version = match shared_version {
+                        Some(version) => version
+                            .checked_add(1)
+                            .ok_or("cluster topology version exhausted")?,
+                        None => shard.publication_version(generation)?,
+                    };
+                    state.cluster_publication = Some(ClusterPublication { version, target });
+                }
                 state.route = RouteState {
-                    generation: expected
-                        .checked_add(1)
-                        .ok_or("route generation exhausted")?,
+                    generation,
                     operation: id,
                     target,
-                    acknowledged: false,
+                    acknowledged: self.shard.is_some() && target.is_some(),
                 };
                 Ok(true)
             })
@@ -110,8 +167,18 @@ impl TcpRoute<'_> {
     }
 }
 
+fn check_withdrawn(route: &RouteState, operation: Uuid) -> Result<()> {
+    if route.operation != operation || route.target.is_some() {
+        return Err("withdrawal generation changed".into());
+    }
+    Ok(())
+}
+
 pub async fn run(config: &Config, journal: &Journal) -> Result<()> {
-    let listener = TcpListener::bind(config.stable).await?;
+    let stable = config
+        .stable
+        .ok_or("shard failover uses cluster redirects instead of a proxy")?;
+    let listener = TcpListener::bind(stable).await?;
     let mut installed = None;
     let mut sessions = JoinSet::new();
     let mut poll = tokio::time::interval(Duration::from_millis(50));

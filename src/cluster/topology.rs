@@ -153,6 +153,29 @@ impl Topology {
         self.nodes.iter().find(|node| node.id == id)
     }
 
+    pub(super) fn primary_ids(&self) -> impl Iterator<Item = &str> {
+        self.nodes
+            .iter()
+            .filter(|node| node.parent.is_none())
+            .map(|node| node.id.as_str())
+    }
+
+    pub(super) fn endpoint_in_use(&self, endpoint: SocketAddr, except: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.endpoint == endpoint && node.id != except)
+    }
+
+    pub(super) fn set_endpoint(&mut self, id: &str, endpoint: SocketAddr, version: i64) {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .expect("configured shard");
+        node.endpoint = endpoint;
+        self.version = version;
+    }
+
     pub(super) fn compatible_update(&self, other: &Self, local: &str) -> bool {
         self.nodes
             .iter()

@@ -219,6 +219,7 @@ impl Cluster {
             return Ok(repl.readonly());
         }
         let mut state = self.state.read().unwrap().clone();
+        state.reconcile_ownership();
         let pending = state.pending_transfer();
         let (Some(id), Some(topology)) = (&state.id, &mut state.topology) else {
             return Ok(denied());
@@ -262,6 +263,13 @@ impl Cluster {
                 if route.transfer(slot, &target, version).is_err() {
                     return Ok(denied());
                 }
+                let token = match self
+                    .begin_slot_transfer(id, &target, slot, version, false)
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(reply) => return Ok(reply),
+                };
                 let position = crate::changes::transaction_position(txn.raw()).await?;
                 txn.require_format(CHUNK_FORMAT_ID);
                 state.moves.insert(
@@ -277,7 +285,7 @@ impl Cluster {
                             source: id.clone(),
                             target,
                             version,
-                            id: Uuid::new_v4().to_string(),
+                            id: token,
                             stream: position.stream.to_string(),
                             next: position.next,
                             live: false,
@@ -374,6 +382,9 @@ impl Cluster {
             Request::CancelSource { slot, id: token } => {
                 if topology.owner(slot).id != *id {
                     return Ok(denied());
+                }
+                if let Err(reply) = self.begin_slot_abort(slot, &token).await {
+                    return Ok(reply);
                 }
                 let Some(transfer) = state
                     .moves
@@ -494,6 +505,9 @@ impl Cluster {
                 if transfer.phase != Phase::Sealed {
                     return Ok(denied());
                 }
+                if let Err(reply) = self.allow_slot_release(slot, &token).await {
+                    return Ok(reply);
+                }
                 if let Some(counts) = counts {
                     if transfer.chunks.is_none()
                         || !Self::finish_chunk_export(&txn, slot, counts).await?
@@ -546,7 +560,7 @@ impl Cluster {
         super::stage(&txn, &state)?;
         let sequence = txn.commit_at(now).await?;
         crate::wait_durable(db.subscribe(), sequence, crate::engine::WORK_BUDGET).await?;
-        *self.state.write().unwrap() = state;
+        self.replace_state(state);
         if let Some((transfer, id)) = checkpoint {
             self.remove_copy_checkpoint(transfer, id);
         }
@@ -559,7 +573,7 @@ impl Cluster {
         source: &str,
     ) -> Result<(String, SocketAddr, Option<Transfer>), Reply> {
         let state = self.state.read().unwrap();
-        let (Some(id), Some(topology)) = (&state.id, &state.topology) else {
+        let (Some(id), Some(topology)) = (&state.id, state.shown_topology()) else {
             return Err(denied());
         };
         let Some(peer) = topology.node(source).filter(|node| node.parent.is_none()) else {
@@ -598,8 +612,7 @@ impl Cluster {
             }
             (
                 state
-                    .topology
-                    .as_ref()
+                    .shown_topology()
                     .and_then(|map| map.node(&transfer.proof.target))
                     .cloned(),
                 transfer.chunks.is_some(),

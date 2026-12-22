@@ -122,6 +122,7 @@ pub(crate) fn known_format(marker: &[u8]) -> bool {
                         | crate::cluster::TRANSFER_FORMAT_ID
                         | crate::cluster::LIVE_TRANSFER_FORMAT_ID
                         | crate::cluster::LIVE_CHUNKS_FORMAT_ID
+                        | crate::cluster::failover::FORMAT_ID
                         | CHUNK_FORMAT_ID
                 )
             })

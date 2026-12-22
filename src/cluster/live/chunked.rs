@@ -202,6 +202,9 @@ impl Cluster {
                 return Some(reply);
             }
             if kind == FINAL {
+                if mode == ImportMode::Step && self.allows_supervised_transfers() {
+                    return Some(Reply::Simple("CONTINUE"));
+                }
                 return self.activate_live(engine, endpoint, end).await;
             }
             if mode == ImportMode::Prepare {
@@ -245,14 +248,18 @@ impl Cluster {
         {
             return Some(Reply::error(format!("ERR {error}")));
         }
-        if !staged {
-            return Some(Reply::Simple("OK"));
-        }
-        self.ordered_transfer(
-            engine,
-            transfer::Request::DiscardChunks(proof),
-            transfer::MAX_PROOF,
-        )
-        .await
+        let slot = proof.slot;
+        let token = proof.id.clone();
+        let reply = if staged {
+            self.ordered_transfer(
+                engine,
+                transfer::Request::DiscardChunks(proof),
+                transfer::MAX_PROOF,
+            )
+            .await?
+        } else {
+            Reply::Simple("OK")
+        };
+        self.finish_slot_abort(slot, &token, reply).await
     }
 }

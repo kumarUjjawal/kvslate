@@ -16,7 +16,7 @@ Kvslate is not applicable to a deployment with one of these properties:
 
 - The workload must get a reply before the data is durable.
 - The deployment requires Sentinel.
-- The deployment requires failover of a cluster shard.
+- The deployment requires failover during offline slot transfers.
 - The deployment requires ASK redirects or search in cluster mode.
 
 Kvslate serves each store from one active writer.
@@ -25,7 +25,7 @@ With S3, a replacement writer can recover without the local disk of the previous
 Local storage is for development on one host.
 
 [Replication](docs/commands/replication.md) supports read-only Kvslate replicas and supervised promotion.
-[Standalone failover](docs/commands/failover.md) uses a separate supervisor and one stable client endpoint.
+[Failover](docs/commands/failover.md) uses a separate supervisor for a standalone writer or primaries in a fixed cluster topology.
 
 [Cluster mode](docs/commands/cluster.md) routes slots across independent primaries. It serves DB 0.
 Shard replicas are read-only. Shard replicas and slot transfers use TLS.
@@ -88,7 +88,8 @@ Set environment variables before you start `kvslated`.
 | `KVSLATE_CLUSTER` | For cluster mode, set the variable to `1`. Activation requires an empty prefix. An operator password is necessary to set the topology. The default is `0`. |
 | `KVSLATE_REPLICATION` | To enable replication, set the variable to `1` on the two peers. Replication requires change capture, TLS, and an operator password. The default is `0`. |
 | `KVSLATE_REPLICATION_CA` | Path to the PEM CA certificates that authenticate the upstream TLS endpoint. Replication mode requires this variable. |
-| `KVSLATE_FAILOVER_CONFIG`, `KVSLATE_FAILOVER_TARGET` | Path to the shared failover JSON and the local target index for a managed writer. The [standalone failover](docs/commands/failover.md) page gives the details. |
+| `KVSLATE_FAILOVER_CONFIG`, `KVSLATE_FAILOVER_TARGET` | Path to the shared failover JSON and target index for a managed writer. |
+| `KVSLATE_CLUSTER_FAILOVER_CONFIG`, `KVSLATE_CLUSTER_NODE_ID` | Path to the shared failover JSON and node ID for a peer in a fixed cluster topology. |
 | `KVSLATE_POINT_READ_SLOTS` | Number of concurrent snapshot slots for standalone `GET`. The range is 0 to 8. The default is 0. |
 | `KVSLATE_CONFIG_FILE` | Optional path for persistent [diagnostic settings](docs/commands/connection.md#diagnostics). |
 | `KVSLATE_METRICS_FILE` | Optional new file for JSON Lines metrics at startup and shutdown. |
@@ -103,7 +104,7 @@ Set environment variables before you start `kvslated`.
 | Connections | [Connection, administration and transactions](docs/commands/connection.md), [Pub/Sub](docs/commands/pubsub.md), [streams](docs/commands/streams.md) |
 | Additional types | [JSON](docs/commands/json.md), [Bloom filters](docs/commands/bloom.md), [sorted integers](docs/commands/sortedint.md), [t-digest](docs/commands/tdigest.md), [time series](docs/commands/timeseries.md) |
 | Scripts and search | [Lua scripting](docs/commands/scripting.md), [search](docs/commands/search.md) |
-| Deployment | [Cluster](docs/commands/cluster.md), [replication](docs/commands/replication.md), [standalone failover](docs/commands/failover.md) |
+| Deployment | [Cluster](docs/commands/cluster.md), [replication](docs/commands/replication.md), [failover](docs/commands/failover.md) |
 
 To get the command registry of your server, send `COMMAND`.
 The [command index](docs/commands/README.md) gives the common client rules.

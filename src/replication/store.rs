@@ -52,7 +52,7 @@ pub(super) async fn wipe(txn: &Txn) -> Result<bool, StorageError> {
     Ok(false)
 }
 
-pub(super) fn apply(txn: &Txn, rows: Vec<Effect>) -> Result<(), StorageError> {
+pub(super) async fn apply(txn: &Txn, rows: Vec<Effect>) -> Result<(), StorageError> {
     for Effect { key, value } in rows {
         if !crate::changes::is_data_row(&key) || key.as_ref() == RESTORE_IN_PROGRESS {
             return Err(StorageError::Format);
@@ -63,7 +63,16 @@ pub(super) fn apply(txn: &Txn, rows: Vec<Effect>) -> Result<(), StorageError> {
                     return Err(StorageError::Format);
                 }
                 // The source's data format can change when a new family is
-                // first written. Capture and replication metadata are local.
+                // first written. Preserve the local shard admission marker.
+                let shard_format = crate::cluster::failover::FORMAT_ID;
+                if txn
+                    .raw()
+                    .get(FORMAT)
+                    .await?
+                    .is_some_and(|marker| marker.contains(&shard_format))
+                {
+                    txn.require_format(shard_format);
+                }
                 txn.raw_put(FORMAT, crate::changes::data_format(value))?;
                 txn.require_format(FORMAT_ID);
             }

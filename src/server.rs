@@ -31,7 +31,7 @@ pub async fn configure_cluster(
     db: &Arc<Db>,
     enabled: bool,
 ) -> Result<Option<Arc<Cluster>>, Box<dyn std::error::Error + Send + Sync>> {
-    Cluster::open(db, enabled, None).await
+    Cluster::open(db, enabled, None, None).await
 }
 
 pub async fn configure_cluster_with_store(
@@ -40,7 +40,7 @@ pub async fn configure_cluster_with_store(
     path: slatedb::object_store::path::Path,
     store: Arc<dyn slatedb::object_store::ObjectStore>,
 ) -> Result<Option<Arc<Cluster>>, Box<dyn std::error::Error + Send + Sync>> {
-    Cluster::open(db, enabled, Some((path, store))).await
+    Cluster::open(db, enabled, Some((path, store)), None).await
 }
 
 pub async fn configure_replication(
@@ -226,10 +226,19 @@ pub async fn serve_configured(
     let mut command_stop = drain.subscribe();
     let mut next_id = 1;
     tokio::pin!(shutdown);
+    let cluster = engine.cluster.clone();
+    let retired = async {
+        match &cluster {
+            Some(cluster) => cluster.retired().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(retired);
     let early_exit = loop {
         tokio::select! {
             biased;
             _ = command_stop.changed() => break None,
+            () = &mut retired => break None,
             result = &mut worker => break Some(result),
             _ = &mut shutdown => break None,
             Some(_) = connections.join_next() => {}
@@ -360,14 +369,30 @@ async fn run_connection(
     mut killed: watch::Receiver<()>,
     inbox: Inbox,
 ) -> io::Result<()> {
+    let cluster = engine.cluster.clone();
+    let serving = connection(stream, engine, session, drain, inbox);
+    tokio::pin!(serving);
+    let serving = std::future::poll_fn(|cx| {
+        // Check again if a socket wakes before its expiry timer after host suspend.
+        if cluster.as_ref().is_some_and(|cluster| !cluster.admitted()) {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        serving.as_mut().poll(cx)
+    });
     tokio::select! {
         biased;
+        () = async {
+            match &cluster {
+                Some(cluster) => cluster.admission_expired().await,
+                None => std::future::pending().await,
+            }
+        } => Ok(()),
         () = async {
             if killed.changed().await.is_err() {
                 std::future::pending::<()>().await;
             }
         } => Ok(()),
-        result = connection(stream, engine, session, drain, inbox) => result,
+        result = serving => result,
     }
 }
 

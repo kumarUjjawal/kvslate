@@ -1,6 +1,6 @@
 use super::{
-    Config, HostConfig, Journal, Launch, LaunchPhase, Mode, Result, Step, Store, prefix,
-    verify_standalone,
+    ClusterControl, Config, HostConfig, Journal, Launch, LaunchPhase, Mode, Result, Step, Store,
+    check_shard_binding, prefix, verify_writer,
 };
 use slatedb::object_store::{ObjectStore, path::Path};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -11,6 +11,7 @@ pub struct Managed {
     pub prefix: Path,
     pub address: SocketAddr,
     pub local: bool,
+    pub cluster: Option<ClusterControl>,
     journal: Journal,
     ticket: Uuid,
     invocation: Uuid,
@@ -22,6 +23,8 @@ impl Managed {
             .ok_or("managed writer needs KVSLATE_FAILOVER_CONFIG")?;
         let target: usize = std::env::var("KVSLATE_FAILOVER_TARGET")?.parse()?;
         let (config, digest) = Config::load(std::path::Path::new(&path))?;
+        let shard = std::env::var("KVSLATE_FAILOVER_SHARD").ok();
+        let config = config.select(shard.as_deref())?;
         let host = config
             .targets
             .get(target)
@@ -62,13 +65,28 @@ impl Managed {
             .await?;
         let op = record.pending.ok_or("missing launch record")?;
         let prefix = prefix(&op.to.prefix)?;
-        let store = config.object_store()?;
-        verify_standalone(store.clone(), prefix.clone(), op.mode == Mode::Bootstrap).await?;
+        let store = config.writer_store()?;
+        let cluster = ClusterControl::writer(&config, journal.clone(), ticket)?;
+        if cluster.is_some() {
+            check_shard_binding(store.as_ref(), &prefix, &journal).await?;
+        } else {
+            super::reject_unmanaged_shard(store.as_ref(), &prefix).await?;
+        }
+        verify_writer(
+            store.clone(),
+            prefix.clone(),
+            op.mode == Mode::Bootstrap,
+            config.shard.as_ref(),
+            config.selected_shard().map(|_| journal.fingerprint()),
+            journal.resumable_transfer().await?,
+        )
+        .await?;
         Ok(Self {
             store,
             prefix,
             address: host.address,
-            local: matches!(config.store, Store::Local { .. }),
+            local: matches!(config.writer_backend(), Store::Local { .. }),
+            cluster,
             journal,
             ticket,
             invocation,

@@ -947,6 +947,9 @@ async fn run(
                 use crate::replication::Job as Repl;
                 let allowed = match &job {
                     Repl::Follow(endpoint, _) => cluster.follow_binding(endpoint).is_some(),
+                    Repl::Retarget { endpoint, .. } => {
+                        cluster.managed_primary().as_ref() == Some(endpoint)
+                    }
                     Repl::Promote | Repl::Fence(_) | Repl::Proof(..) => false,
                     _ => true,
                 };

@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use slatedb::Db;
-use uuid::Uuid;
 
 use crate::changes::{Position, Snapshot, transaction_position};
 use crate::engine::{Engine, Job};
@@ -261,6 +260,7 @@ impl Cluster {
             return Ok(replication.readonly());
         }
         let mut state = self.state.read().unwrap().clone();
+        state.reconcile_ownership();
         let (Some(id), Some(topology)) = (&state.id, &state.topology) else {
             return Ok(denied());
         };
@@ -301,6 +301,13 @@ impl Cluster {
                 if topology.clone().transfer(slot, &target, version).is_err() {
                     return Ok(denied());
                 }
+                let token = match self
+                    .begin_slot_transfer(id, &target, slot, version, true)
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(reply) => return Ok(reply),
+                };
                 let position = match transaction_position(txn.raw()).await {
                     Ok(position) => position,
                     Err(error) => return position_or_offline(error),
@@ -318,7 +325,7 @@ impl Cluster {
                             source: id.clone(),
                             target,
                             version,
-                            id: Uuid::new_v4().to_string(),
+                            id: token,
                             stream: position.stream.to_string(),
                             next: position.next,
                             live: true,
@@ -492,6 +499,14 @@ impl Cluster {
                 }
             }
             Request::Abort { slot, token } | Request::Discard { slot, token } => {
+                if abort && self.allows_supervised_transfers() {
+                    if topology.owner(slot).id != *id {
+                        return Ok(denied());
+                    }
+                    if let Err(reply) = self.begin_slot_abort(slot, &token).await {
+                        return Ok(reply);
+                    }
+                }
                 let Some(transfer) = state
                     .moves
                     .get(&slot)
@@ -523,7 +538,7 @@ impl Cluster {
         super::stage(&txn, &state)?;
         let sequence = txn.commit_at(now).await?;
         crate::wait_durable(db.subscribe(), sequence, crate::engine::WORK_BUDGET).await?;
-        *self.state.write().unwrap() = state;
+        self.replace_state(state);
         if let Some((transfer, id)) = checkpoint {
             self.remove_copy_checkpoint(transfer, id);
         }

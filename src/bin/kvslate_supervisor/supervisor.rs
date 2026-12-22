@@ -1,11 +1,12 @@
 use super::{
     host::{Host, Hosts, Service},
     probe::{Info, Probe},
-    route::{Route, TcpRoute},
+    route::{JournalRoute, Route},
 };
 use kvslate::failover::{
     Active, Cause, Completed, Config, Handoff, Journal, LaunchPhase, Lease, Mode, Proof, Record,
-    Result, RouteState, Step, StopPhase, now_ms, prefix, verify_replica_prefix, verify_standalone,
+    Result, RouteState, SLOT_TRANSFER_BUSY, Step, StopPhase, bind_shard, now_ms, prefix,
+    verify_replica_prefix, verify_writer,
 };
 use std::{
     path::Path,
@@ -14,7 +15,48 @@ use std::{
 use uuid::Uuid;
 
 pub async fn init(config: &Config, journal: &Journal) -> Result<()> {
-    verify_standalone(config.object_store()?, prefix(&config.prefix)?, true).await?;
+    let created = if let Some(ids) = config.cluster_shards() {
+        let writers = ids
+            .map(|id| config.select(Some(id)))
+            .collect::<Result<Vec<_>>>()?;
+        for writer in &writers {
+            verify_initial_prefix(writer).await?;
+        }
+        let mut shards = std::collections::BTreeMap::new();
+        for writer in &writers {
+            bind_shard(writer, journal).await?;
+            let id = writer.selected_shard().ok_or("missing primary ID")?;
+            shards.insert(id.to_owned(), initial_record(writer, journal));
+        }
+        journal
+            .create_cluster(
+                config.cluster_version().ok_or("missing topology version")?,
+                shards,
+            )
+            .await?
+    } else {
+        verify_initial_prefix(config).await?;
+        if config.cluster {
+            bind_shard(config, journal).await?;
+        }
+        journal.create(initial_record(config, journal)).await?
+    };
+    if !created {
+        return Err("failover deployment already initialized".into());
+    }
+    Ok(())
+}
+
+async fn verify_initial_prefix(config: &Config) -> Result<()> {
+    let store = config.writer_store()?;
+    let path = prefix(&config.prefix)?;
+    if config.shard.is_none() {
+        kvslate::failover::reject_unmanaged_shard(store.as_ref(), &path).await?;
+    }
+    verify_writer(store, path, true, config.shard.as_ref(), None, None).await
+}
+
+fn initial_record(config: &Config, journal: &Journal) -> Record {
     let to = Active {
         target: config.primary,
         prefix: config.prefix.clone(),
@@ -22,28 +64,23 @@ pub async fn init(config: &Config, journal: &Journal) -> Result<()> {
         node: None,
     };
     let pending = operation(Mode::Bootstrap, Cause::Bootstrap, None, to, now_ms());
-    if !journal
-        .create(Record {
-            revision: 0,
-            config: journal.fingerprint().into(),
-            lease: None,
-            route: RouteState {
-                generation: 0,
-                operation: pending.id,
-                target: None,
-                acknowledged: false,
-            },
-            active: None,
-            planned: false,
-            planned_stop: None,
-            pending: Some(pending),
-            last_failover: None,
-        })
-        .await?
-    {
-        return Err("failover deployment already initialized".into());
+    Record {
+        revision: 0,
+        config: journal.fingerprint().into(),
+        lease: None,
+        route: RouteState {
+            generation: 0,
+            operation: pending.id,
+            target: None,
+            acknowledged: config.cluster,
+        },
+        cluster_publication: None,
+        active: None,
+        planned: false,
+        planned_stop: None,
+        pending: Some(pending),
+        last_failover: None,
     }
-    Ok(())
 }
 
 pub async fn request_switchover(journal: &Journal) -> Result<()> {
@@ -97,7 +134,7 @@ fn operation(
 pub struct Supervisor<'a> {
     config: &'a Config,
     journal: &'a Journal,
-    route: TcpRoute<'a>,
+    route: JournalRoute<'a>,
     hosts: Hosts<'a>,
     owner: Uuid,
     probe: Probe,
@@ -109,10 +146,11 @@ impl<'a> Supervisor<'a> {
         Ok(Self {
             config,
             journal,
-            route: TcpRoute(journal),
+            route: JournalRoute::new(journal, config.shard.as_ref()),
             hosts: Hosts {
                 config: file,
                 targets: &config.targets,
+                shard: config.selected_shard(),
                 children: Default::default(),
             },
             owner: Uuid::new_v4(),
@@ -126,6 +164,7 @@ impl<'a> Supervisor<'a> {
         let mut failures = 0u32;
         let mut next_probe = Instant::now();
         let mut their_lease = false;
+        let mut transfer_blocked = false;
         loop {
             self.hosts
                 .children
@@ -179,10 +218,14 @@ impl<'a> Supervisor<'a> {
                 .targets
                 .get(active.target)
                 .ok_or("unknown serving writer")?;
-            let (direct, routed) = tokio::join!(
-                self.probe.durable(target.probe_address(), target),
-                self.probe.durable(self.config.stable, target),
-            );
+            self.probe.refresh(self.config, self.journal).await?;
+            let (direct, routed) =
+                tokio::join!(self.probe.durable(target.probe_address(), target), async {
+                    match self.config.stable {
+                        Some(stable) => self.probe.durable(stable, target).await,
+                        None => false,
+                    }
+                },);
             next_probe = Instant::now() + Duration::from_millis(self.config.probe_interval_ms);
             failures = if direct || routed {
                 0
@@ -200,7 +243,17 @@ impl<'a> Supervisor<'a> {
                 } else {
                     Cause::DurableProbeFailed
                 };
-                self.begin(active, cause, detected, false).await?;
+                match self.begin(active, cause, detected, false).await {
+                    Ok(()) => transfer_blocked = false,
+                    Err(error) if error.to_string() == SLOT_TRANSFER_BUSY => {
+                        if !transfer_blocked {
+                            eprintln!("{SLOT_TRANSFER_BUSY}");
+                        }
+                        transfer_blocked = true;
+                        failures = 0;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
@@ -428,7 +481,7 @@ impl<'a> Supervisor<'a> {
                         .withdraw(self.owner, op.id, route.generation)
                         .await?;
                 }
-                if self.route.close_sessions(op.id).await? {
+                if self.route.close_sessions(self.owner, op.id).await? {
                     self.step(
                         op,
                         if op.mode == Mode::Promote {
@@ -661,11 +714,12 @@ impl<'a> Supervisor<'a> {
         } else {
             return Err("replacement has no attributable service invocation".into());
         }
+        self.probe.refresh(self.config, self.journal).await?;
         Ok(self
             .probe
             .durable(
                 if stable {
-                    self.config.stable
+                    self.config.stable.unwrap_or_else(|| target.probe_address())
                 } else {
                     target.probe_address()
                 },

@@ -1,12 +1,16 @@
-# Standalone failover
+# Failover
 
-Standalone failover uses the `kvslate-supervisor` program. Clients use one stable endpoint. Sentinel and cluster shard failover are unsupported.
+Kvslate failover uses the `kvslate-supervisor` program. Sentinel is unsupported.
+
+## Standalone failover
+
+Standalone clients use one stable endpoint.
 
 The supervisor is the process that `kvslate-supervisor run` starts. The controller is the host that runs the supervisor.
 
 Run `kvslate-supervisor` on a host that is not a writer host.
 
-## Prepare a deployment
+### Prepare a deployment
 
 - Prepare two private writer listeners and a controller.
 - Block application access to the writer listeners.
@@ -18,7 +22,7 @@ Run `kvslate-supervisor` on a host that is not a writer host.
 
 The local store is for same-host fixtures.
 
-## Run a deployment
+### Run a deployment
 
 1. Prepare an unused writer prefix, or stop each writer on the existing prefix.
 2. Install the same failover configuration (a JSON file) on the controller and on the writer hosts. The bytes must be identical.
@@ -27,7 +31,7 @@ The local store is for same-host fixtures.
 5. Start `kvslate-supervisor run /etc/kvslate/failover.json` on the controller. A second supervisor can wait for the lease.
 6. Configure the clients to connect to the stable endpoint.
 
-### Configuration fields
+#### Configuration fields
 
 The configuration must contain `deployment`, `prefix`, `stable`, `store` and `targets`. Each target has an index in the configuration. `primary` selects the initial writer. Each target has an `address` and a `host`. An optional `probe_address` can give the controller a separate path to the same listener.
 
@@ -56,7 +60,7 @@ Each probe writes the reserved key `__kvslate:failover:DEPLOYMENT` with a short 
 
 Use this key only for the supervisor.
 
-### Host and route adapters
+#### Host and route adapters
 
 Do these steps for Linux hosts:
 
@@ -78,7 +82,7 @@ The route adapter compares the expected generation and operation ID. Before the 
 
 Run one route process for each stable endpoint.
 
-## Warm replica
+### Warm replica
 
 1. Provision an isolated TLS replica.
 2. Connect the replica to the current writer with the documented replication commands.
@@ -92,7 +96,7 @@ If the warm replica is disconnected or a sync is in progress, the supervisor use
 
 Same-prefix recovery stays available after a successful promotion. Then it uses the promoted prefix.
 
-## Observe and reconcile
+### Observe and reconcile
 
 To see the serving generation, the pending step, the last cause, and the duration, run `kvslate-supervisor status /etc/kvslate/failover.json`.
 
@@ -113,3 +117,77 @@ CAUTION: While the result is unknown, do not remove the journal. Do not open a f
 Clients must treat a lost reply as uncertain.
 
 The built-in route is a single endpoint process. The lease can replace the supervisor. The lease does not supply a second network listener. The lease does not recover an unavailable object store.
+
+## Cluster shard failover
+
+The supervisor can replace primaries in a cluster with a fixed slot map.
+The replacement opens the same prefix and keeps the same cluster node ID and slots.
+The storage fence stops the old writer.
+The supervisor publishes a higher topology version after the replacement proves that it can write.
+Nodes read this version from the journal.
+They send `MOVED` to the new address.
+
+### Prepare the cluster
+
+1. Reserve at least two addresses for the supervised shard. Make each address reachable by the cluster clients.
+2. Install the same release on all nodes. This release uses storage format 25 for the fixed topology.
+3. If the cluster already exists, stop all nodes and disable automatic restart. Use the exact installed slot map and version. Each prefix must have no slot transfer records.
+4. Use the standalone controller and host settings above. Use the same object store for the supervised prefix and the control journal.
+5. Set `"cluster": true`. Remove `stable` and `warm`. Use only startable targets.
+6. Set `shard` to an object with `id`, `topology`, and `version`. Use the primary node ID, the complete `CLUSTERX SETNODES` description, and its version. The address in the description must match the initial target.
+7. Install the same failover configuration on the controller and all nodes. Give the controller write access to its journal and cluster binding under `_kvslate_failover`. Give the managed writers read and write access to the journal. Give peer nodes read access to the journal.
+8. Use the target settings for each managed writer host. Set `KVSLATE_CLUSTER=1`. The supervisor starts the writer.
+9. On each other node, set `KVSLATE_CLUSTER=1`, `KVSLATE_CLUSTER_FAILOVER_CONFIG` to the configuration path, and `KVSLATE_CLUSTER_NODE_ID` to that node's ID. Keep its own prefix and listener address.
+
+### Start and operate the cluster
+
+1. Run `kvslate-supervisor init CONFIG` one time.
+2. Start the other nodes. Start `kvslate-supervisor run CONFIG` on the controller. Cluster clients use node addresses and `MOVED`.
+3. Use `kvslate-supervisor status CONFIG` to check the active target and the published version. Check `CLUSTERX VERSION` and `CLUSTER SLOTS` on each node before you send traffic.
+4. Configure clients with a surviving seed address. Reserve keys that start with `__kvslate:failover:DEPLOYMENT:` for the supervisor.
+
+To request a planned replacement, use `kvslate-supervisor switchover CONFIG`.
+If the supervisor pauses, use the journal to reconcile the handoff.
+Keep the cluster binding and the journal.
+An old launch ticket cannot open the prefix again.
+
+### Supervise all primaries
+
+1. Start with fresh prefixes or a cluster that does not use the single-shard profile.
+2. Use the common settings from the preceding procedure. Keep `cluster` set to `true`. Remove `shard`, `prefix`, `primary`, and `targets` from the top level.
+3. Set `cluster_shards` to an object with `topology`, `version`, and `writers`. Use the full slot map and its version.
+4. In `writers`, use each primary node ID as a key. For each primary, set its `prefix`, `primary` target index, and `targets`. To use a separate data store, set that writer's `store`. The top-level store holds the control journal.
+5. Give each primary separate storage and reserved target addresses. Give every controller and managed writer access to the shared journal. Give the other nodes read access.
+6. Set `KVSLATE_FAILOVER_SHARD` to the primary node ID on each systemd writer host. Keep the target index specific to that host.
+7. Run `kvslate-supervisor init CONFIG` once for the cluster.
+8. Run `kvslate-supervisor run CONFIG SHARD_ID` for each primary. A second process for the same ID can wait for its lease.
+9. Run `kvslate-supervisor status CONFIG` to see the shared version and the shard records. To see one record, add its shard ID. For a planned replacement, run `kvslate-supervisor switchover CONFIG SHARD_ID`.
+
+The supervisors use separate leases and one conditional journal.
+If one supervisor stops, the other supervisors can continue.
+If the journal store stops, managed writers cannot renew permission to serve.
+
+### Limits
+
+- To change from a single-shard profile to a configuration that supervises all primaries, use unenrolled prefixes.
+- The profile refuses operator topology edits and enrollment of prefixes with transfer records. If all primaries are supervised, use the cluster slot transfer procedure. If an offline slot transfer or a transfer abort is in progress, automatic replacement waits until it finishes. During a live transfer, the replacement can resume from the durable copy or cutover position.
+- To create a checkpoint from the supervised writer, use `BGSAVE`.
+- Use the same configuration and control store for the entire cluster.
+- If a replica already follows the shard, it reconnects to the published address. The replica verifies the upstream identity before it changes the address. During reconnection, it can redirect reads to the replacement. Set up each new replica with `REPLICAOF` one time.
+- If the managed writer cannot read the journal, its permission to serve expires. Other nodes can continue to serve their own slots.
+- During a handoff, a node can return the old address until it reads the new version. A client can retry through a surviving seed.
+- Automatic recovery requires the original object store and an available prepared target. The profile does not support warm promotion.
+
+### Return to operator management
+
+This offline procedure applies to a configuration with `cluster_shards`. Retirement ends failover for that configuration.
+
+1. Stop client traffic and finish all handoffs and slot transfers. Make a checkpoint of each primary.
+2. Record the published topology version and addresses. Stop the supervisors.
+3. Run `kvslate-supervisor retire CONFIG`. Wait for the managed writers to stop. Stop the replicas.
+4. For each primary, run `kvslate-supervisor prepare-detach CONFIG SHARD_ID`. This command saves the final topology on the prefix. It keeps the startup guard. If preparation stops, repeat the command before you release any guards.
+5. After all preparations finish, run `kvslate-supervisor release-detached CONFIG SHARD_ID` for each primary. This command verifies the saved topology before it releases the startup guard.
+6. Start each primary on its published address and original prefix with `KVSLATE_CLUSTER=1`. Use the normal cluster configuration. Start one writer for each prefix.
+7. Rebuild the read-only replicas in fresh prefixes with the same topology. Use the replica setup procedure.
+
+Keep the retired journal and cluster binding. The retired configuration cannot launch writers again. Use the operator topology commands for subsequent changes.
