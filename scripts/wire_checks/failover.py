@@ -465,7 +465,7 @@ class ShardDeployment(Deployment):
             settings.update(KVSLATE_CLUSTER_FAILOVER_CONFIG=str(self.cfg), KVSLATE_CLUSTER_NODE_ID=local_id)
         # Peer databases stay on local disk. Only the supervised shard uses
         # the object store under test.
-        if self.s3 and prefix == self.config["prefix"]:
+        if self.s3 and prefix == self.config.get("prefix"):
             settings.update(KVSLATE_S3_BUCKET=self.config["store"]["bucket"], KVSLATE_S3_PREFIX=prefix)
         return fixture_env(self.store, settings, child_env=self.cli_env())
 
@@ -913,6 +913,7 @@ def rustfs(dep):
     }
     dep.config["store"] = {"kind": "s3", "bucket": bucket, "region": region}
     dep.write_config()
+    return name
 
 
 def shard_transfer_refusal():
@@ -1391,6 +1392,9 @@ def retire_supervised_cluster(object_store=False):
         slot = crc_hqx(b"b", 0) % 16384
         assert source.command("SET", key, "moved") == OK
         assert observer.command("SET", "{a}detach-untouched", "kept") == OK
+        probe = "{2}checkpoint-replica"
+        assert source.command("SET", probe, "before") == OK
+        replica = start_shard_replica(dep, current[0], probe)
         assert source.command("CLUSTERX", "MIGRATE", slot, dep.ids[1]) == OK
         busy = dep.call("retire", check=False)
         assert busy.returncode and b"finish all handoffs and slot transfers" in busy.stderr, busy.stderr
@@ -1404,6 +1408,29 @@ def retire_supervised_cluster(object_store=False):
         version = dep.group()["topology_version"]
         assert version == 6
 
+        with dep.client(current[0], operator=True) as writer:
+            reply = writer.command("BGSAVE")
+            assert reply == (b"+", b"Background saving started"), reply
+
+            def saved():
+                kind, fields = writer.command("INFO", "persistence")
+                return (kind == b"$" and b"rdb_bgsave_in_progress:0" in fields
+                        and b"rdb_last_bgsave_status:ok" in fields)
+
+            until(saved)
+            assert writer.command("LASTSAVE")[1] > 0
+            assert writer.command("MULTI") == OK
+            assert writer.command("BGSAVE") == (b"+", b"QUEUED")
+            assert writer.command("EXEC") == (b"*", [(b"+", b"Background saving scheduled")])
+            until(saved)
+            assert writer.command("SHUTDOWN", "SAVE") == (
+                b"-", b"ERR Kvslate checkpoints require a standalone writable primary",
+            )
+        with dep.client(dep.replica_addr, operator=True) as follower:
+            assert follower.command("BGSAVE") == (
+                b"-", b"ERR Kvslate checkpoints require a standalone writable primary",
+            )
+
         def invoke(command, i=None, *, check=True):
             args = [SUPERVISOR, command, dep.cfg]
             if i is not None:
@@ -1415,6 +1442,8 @@ def retire_supervised_cluster(object_store=False):
         assert dep.group()["retired"] is True
         for addr in current:
             until(lambda: not dep.responds(addr))
+        replica.kill()
+        replica.wait(timeout=5)
 
         denied = invoke("release-detached", 0, check=False)
         assert denied.returncode and b"prepared" in denied.stderr, denied.stderr

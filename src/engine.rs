@@ -876,15 +876,19 @@ async fn run(
             size,
             permits,
         } = request;
-        let checkpoint_allowed =
-            || cluster.is_none() && replication.as_ref().is_none_or(|repl| repl.writable());
+        let writable = || replication.as_ref().is_none_or(|repl| repl.writable());
+        let bgsave_allowed = || {
+            writable()
+                && cluster
+                    .as_ref()
+                    .is_none_or(|cluster| cluster.managed_checkpoint_allowed())
+        };
         if let Job::Admin(command) = command {
             let reply = match command {
                 AdminCommand::LastSave => Reply::Integer(admin.persistence().last_save),
-                AdminCommand::BgSave if checkpoint_allowed() => admin.bgsave(budget).await,
-                AdminCommand::BgSave | AdminCommand::Shutdown { save: true }
-                    if !checkpoint_allowed() =>
-                {
+                AdminCommand::BgSave if bgsave_allowed() => admin.bgsave(budget).await,
+                AdminCommand::BgSave => Reply::error(SAVE_UNSUPPORTED),
+                AdminCommand::Shutdown { save: true } if cluster.is_some() || !writable() => {
                     Reply::error(SAVE_UNSUPPORTED)
                 }
                 AdminCommand::Abort => Reply::error("ERR No shutdown in progress."),
@@ -903,7 +907,6 @@ async fn run(
                     tracing::warn!(?planned, "could not record planned shutdown");
                     Reply::error("ERR Could not record Kvslate planned shutdown")
                 }
-                AdminCommand::BgSave => unreachable!(),
             };
             let _ = response.send(reply);
             continue;
@@ -1072,7 +1075,9 @@ async fn run(
         };
         if matches!(
             command,
-            Job::Keys(_) | Job::Cluster(ClusterRequest::SlotKeys { .. })
+            Job::Keys(_)
+                | Job::Cluster(ClusterRequest::SlotKeys { .. })
+                | Job::Data(DataCommand::String(StringCommand::Mget(_)))
         ) {
             let mut txn = Txn::begin_read_only(&db)?;
             if cluster.is_some() {
@@ -1087,26 +1092,39 @@ async fn run(
             let flusher = flusher.clone();
             let slots = key_scan_slots.clone();
             publishes.spawn(async move {
-                let timeout = if matches!(command, Job::Keys(_)) {
-                    "ERR Kvslate KEYS exceeds its time limit"
-                } else {
-                    "ERR Kvslate slot scan exceeds its time limit"
+                let timeout = match &command {
+                    Job::Keys(_) => "ERR Kvslate KEYS exceeds its time limit",
+                    Job::Cluster(_) => "ERR Kvslate slot scan exceeds its time limit",
+                    _ => "TRYAGAIN Kvslate multi-key read timed out",
                 };
                 let read = async {
                     match command {
-                        Job::Keys(pattern) => {
+                        Job::Cluster(ClusterRequest::SlotKeys { slot, count }) => {
+                            txn.slot_keys(slot, count, now, &slots).await
+                        }
+                        command => {
                             if (access.revision.is_some() && access.image != image)
                                 || !access.authorized(&txn).await?
                             {
                                 return Ok(keyspace::revoked_token());
                             }
-                            txn.set_epoch(txn.resolve_epoch(access.namespace).await?);
-                            crate::scan::keys(&txn, &pattern, now, &slots).await
+                            let epoch = txn.resolve_epoch(access.namespace).await?;
+                            txn.set_epoch(epoch);
+                            match command {
+                                Job::Keys(pattern) => crate::scan::keys(&txn, &pattern, now, &slots).await,
+                                Job::Data(command) => {
+                                    let _permit = slots.acquire_owned().await.expect("read slots stay open");
+                                    let scope = Scope {
+                                        epoch,
+                                        namespace: NamespaceId(access.namespace),
+                                    };
+                                    keyspace::evaluate(&txn, scope, command, now, &mut WorkBudget::default())
+                                        .await
+                                        .map(Effects::into_reply)
+                                }
+                                _ => unreachable!(),
+                            }
                         }
-                        Job::Cluster(ClusterRequest::SlotKeys { slot, count }) => {
-                            txn.slot_keys(slot, count, now, &slots).await
-                        }
-                        _ => unreachable!(),
                     }
                 };
                 let reply = tokio::select! {
@@ -1444,7 +1462,7 @@ async fn run(
                     pubsub.subscribe(id, pubsub::scope(access), command)
                 }
                 Job::Exec(mut batch) => {
-                    let scheduled = admin.prepare_batch(&mut batch, checkpoint_allowed());
+                    let scheduled = admin.prepare_batch(&mut batch, bgsave_allowed());
                     let Some(effects) = crate::transaction::evaluate(
                         &txn,
                         scope,

@@ -60,7 +60,8 @@ These commands require the `operator` user. To enable this user, set `KVSLATE_OP
 
 The server recovers the `LASTSAVE` time from the stored checkpoints. While those checkpoints exist, the time never decreases across restarts.
 
-Use `BGSAVE` or `SHUTDOWN SAVE` on a standalone writable primary.
+Use `BGSAVE` on a standalone writable primary or a supervised cluster primary with permission to serve writes.
+Use `SHUTDOWN SAVE` on a standalone writable primary.
 
 Checkpoints stay until you remove them outside the server. Ordinary writes and flushes do not change `LASTSAVE`.
 

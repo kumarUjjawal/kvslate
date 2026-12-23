@@ -512,9 +512,13 @@ class Forward(socketserver.BaseRequestHandler):
                         return
                     gate.paths.update((up, down))
                 try:
+                    peers = {up.fileno(): up, down.fileno(): down}
+                    poller = select.poll()
+                    for fd in peers:
+                        poller.register(fd, select.POLLIN)
                     while True:
-                        ready, _, _ = select.select([up, down], [], [])
-                        for reader in ready:
+                        for fd, _ in poller.poll():
+                            reader = peers[fd]
                             data = reader.recv(65536)
                             if not data:
                                 return

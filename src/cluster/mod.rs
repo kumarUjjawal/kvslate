@@ -217,6 +217,10 @@ impl Cluster {
         })
     }
 
+    pub(crate) fn managed_checkpoint_allowed(&self) -> bool {
+        self.admission.get().is_some() && self.admitted() && self.writable()
+    }
+
     pub(crate) async fn admission_expired(&self) {
         let Some(mut grant) = self.admission.get().cloned() else {
             return std::future::pending().await;

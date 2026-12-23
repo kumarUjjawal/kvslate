@@ -470,6 +470,41 @@ async fn cold_object_read_holds_the_ordered_lane_without_blocking_sessions() {
 }
 
 #[tokio::test]
+async fn stalled_mget_times_out_without_closing_the_writer() {
+    const MGET: &[u8] = b"*3\r\n$4\r\nMGET\r\n$4\r\ncold\r\n$7\r\nmissing\r\n";
+    const LIMIT: &[u8] = b"-TRYAGAIN Kvslate multi-key read timed out\r\n";
+    let (db, fault) = cold_store(None).await;
+    let (address, stop, server, _) = start_server(db, 0).await;
+    let mut reader = TcpStream::connect(address).await.unwrap();
+    let mut writer = TcpStream::connect(address).await.unwrap();
+
+    fault.pause_sst.store(true, Ordering::Release);
+    reader.write_all(MGET).await.unwrap();
+    tokio::time::timeout(WAIT, fault.attempt.notified())
+        .await
+        .expect("MGET reached the stalled SST read");
+
+    writer.write_all(WRITE).await.unwrap();
+    check_reply(&mut writer, b"+OK\r\n").await;
+    let mut reply = vec![0; LIMIT.len()];
+    tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, LIMIT);
+
+    reader.write_all(MGET).await.unwrap();
+    check_reply(&mut reader, b"*2\r\n$5\r\nvalue\r\n$-1\r\n").await;
+    writer
+        .write_all(b"*2\r\n$3\r\nGET\r\n$7\r\nwaiting\r\n")
+        .await
+        .unwrap();
+    check_reply(&mut writer, b"$7\r\nwritten\r\n").await;
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn cold_snapshot_preserves_fifo_and_lets_later_writes_reply() {
     for slots in [1, 2, 4] {
         let (db, fault) = cold_store(None).await;
