@@ -6,6 +6,12 @@ Before version 1.0, a new minor version can have incompatible changes.
 
 ## Unreleased
 
+### Added
+
+- Docker images for Linux amd64 and arm64.
+- Program archives for Linux amd64, Linux arm64, and macOS arm64.
+- A manual release workflow with a dry run and backfill support.
+
 ## 0.1.0 - 2026-12-31
 
 This is the first release.

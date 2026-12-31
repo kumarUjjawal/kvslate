@@ -1,0 +1,321 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the v prefix
+        type: string
+        required: true
+      dry_run:
+        description: Check the source and build the artifacts without publishing
+        type: boolean
+        default: true
+      backfill:
+        description: Build artifacts from an existing tag for its published release
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  RELEASE_BACKFILL: ${{ inputs.backfill }}
+  RELEASE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      tag: ${{ steps.source.outputs.tag }}
+      minor: ${{ steps.source.outputs.minor }}
+      prerelease: ${{ steps.source.outputs.prerelease }}
+      latest: ${{ steps.source.outputs.latest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the version, changelog, branch, and tag
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | .tag_name' > "$RUNNER_TEMP/published.txt"
+          python3 scripts/release/verify.py check --published "$RUNNER_TEMP/published.txt" \
+            --notes "$RUNNER_TEMP/notes.md" --output "$GITHUB_OUTPUT"
+      - name: Check CI and existing publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ steps.source.outputs.revision }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          check_ci() {
+            local passed
+            passed=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+              -f head_sha="$1" -f event=push --jq '.workflow_runs | any(.conclusion == "success")')
+            if [[ $passed != true ]]; then
+              echo "The Local gates workflow has no successful push run for $1." >&2
+              exit 1
+            fi
+          }
+          check_ci "$GITHUB_SHA"
+          published=$(scripts/release/crate-status.sh "$RELEASE_VERSION")
+          echo "Crate version already published: $published"
+          if [[ $RELEASE_BACKFILL == true ]]; then
+            check_ci "$RELEASE_REVISION"
+            test "$published" = true
+            draft=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq '.draft')
+            test "$draft" = false
+          fi
+      - name: Verify the crate package
+        env:
+          RELEASE_REVISION: ${{ steps.source.outputs.revision }}
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          git archive "$RELEASE_REVISION" | tar -x -C "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          cargo package --locked
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
+          overwrite: true
+
+  archives:
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          path: source
+          persist-credentials: false
+      - name: Build the Linux program archive
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/archives"
+          # Use Debian 12 glibc for the Linux archives.
+          docker run --rm --workdir /work \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work" \
+            --mount "type=bind,source=$RUNNER_TEMP/archives,target=/out" \
+            rust@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 \
+            scripts/release/archive.sh source /out "$RELEASE_VERSION" "$TARGET"
+      - name: Build the macOS program archive
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/release/archive.sh source "$RUNNER_TEMP/archives" "$RELEASE_VERSION" "$TARGET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: ${{ runner.temp }}/archives/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  assets:
+    needs: archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-notes
+          path: dist
+      - name: Write and check the archive checksums
+        working-directory: dist
+        run: |
+          export LC_ALL=C
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 3
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-assets
+          path: dist
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  images:
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          path: source
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
+      - name: Install image test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-tools skopeo
+      - name: Build and test the image
+        env:
+          ARCH: ${{ matrix.arch }}
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: scripts/release/image.sh source "linux/$ARCH" "$RUNNER_TEMP/kvslate-linux-$ARCH.oci.tar"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/kvslate-linux-${{ matrix.arch }}.oci.tar
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  publish-crate:
+    if: ${{ !inputs.dry_run }}
+    needs: [verify, assets, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          path: source
+          persist-credentials: false
+      - name: Publish the crate if the version is missing
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          published=$(scripts/release/crate-status.sh "$RELEASE_VERSION")
+          if [[ $published == true ]]; then
+            echo "kvslate $RELEASE_VERSION is already on crates.io. Skip crate publication."
+            exit 0
+          fi
+          test "$RELEASE_BACKFILL" = false
+          : "${CARGO_REGISTRY_TOKEN:?Set the release environment secret CARGO_REGISTRY_TOKEN}"
+          cd source
+          # For trusted publishing, configure this repository, workflow, and environment on crates.io.
+          # Grant id-token: write. Use crates-io-auth-action to exchange OIDC for a short-lived Cargo token.
+          cargo publish --locked
+
+  publish-image:
+    if: ${{ !inputs.dry_run }}
+    needs: [verify, publish-crate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
+      - name: Install Skopeo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Authenticate to GHCR
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$REGISTRY_USER" --password-stdin
+      - name: Publish platform digests and the image index
+        env:
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_MINOR: ${{ needs.verify.outputs.minor }}
+          RELEASE_LATEST: ${{ needs.verify.outputs.latest }}
+        run: scripts/release/publish-image.sh images
+
+  publish-release:
+    if: ${{ !inputs.dry_run }}
+    needs: [verify, publish-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-assets
+          path: dist
+      # The attestation records the workflow commit. Backfill builds an older tag.
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f  # v3.2.0
+        if: ${{ !inputs.backfill }}
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Attach the archives and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          RELEASE_LATEST: ${{ needs.verify.outputs.latest }}
+        run: scripts/release/publish-release.sh dist

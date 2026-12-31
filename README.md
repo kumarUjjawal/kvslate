@@ -71,6 +71,32 @@ The [security policy](SECURITY.md) tells you how to report a vulnerability.
 
 The second command returns `hello`. The default listener uses loopback and port 6379.
 
+## Run with Docker
+
+The image is `ghcr.io/OWNER/kvslate:VERSION`. Replace `OWNER` with the lowercase repository owner. Replace `VERSION` with the release version.
+
+The image listens on port 6379 on all interfaces. Set a password and supply a TLS certificate chain and private key. Put the certificate and key in `tls/server.crt` and `tls/server.key`. Give user ID 999 read access to these files.
+
+Create a private `redis.env` file. Set `KVSLATE_PASSWORD`, `KVSLATE_TLS_CERT=/tls/server.crt`, and `KVSLATE_TLS_KEY=/tls/server.key` in this file.
+
+For local storage, mount a named volume at `/var/lib/kvslate`.
+
+```sh
+image=ghcr.io/OWNER/kvslate:VERSION
+docker run -d --name kvslate-local --read-only -p 6379:6379 \
+  --env-file redis.env -v kvslate-data:/var/lib/kvslate \
+  --mount "type=bind,src=$(pwd)/tls,dst=/tls,readonly" "$image"
+```
+
+For S3, copy `redis.env` to a private `s3.env` file. Add `KVSLATE_S3_BUCKET`, `KVSLATE_S3_PREFIX`, and `AWS_REGION`. Give the container access to workload credentials. If the local container uses port 6379, stop it first.
+
+```sh
+docker run -d --name kvslate-s3 --read-only -p 6379:6379 \
+  --env-file s3.env --mount "type=bind,src=$(pwd)/tls,dst=/tls,readonly" "$image"
+```
+
+The Docker health check sends `PING` inside the container. It checks for a Redis reply. Use a fixed port in `KVSLATE_LISTEN` with this check. To read the health status, run `docker inspect --format '{{.State.Health.Status}}' kvslate-local`. When you connect a client, verify the server certificate and authenticate.
+
 ## Configuration
 
 Set environment variables before you start `kvslated`.
