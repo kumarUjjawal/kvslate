@@ -41,6 +41,7 @@ The [changelog](CHANGELOG.md) lists the changes of each release.
 - Version numbers obey Semantic Versioning. Before version 1.0, a new minor version can have incompatible changes.
 - The Rust library items of the crate are internal. They have no stability guarantee.
 - A new release can change the storage format. After a store opens with the new format, an older release cannot open it.
+- Cluster mode, slot transfers, and failover have tests on one computer with an S3-compatible store. They have no test on Amazon S3 or across hosts.
 - With local storage, Kvslate does not synchronize files to the disk. A reply means that the data survives a failure of the server process. The data can be lost if the host loses power.
 The [security policy](SECURITY.md) tells you how to report a vulnerability.
 

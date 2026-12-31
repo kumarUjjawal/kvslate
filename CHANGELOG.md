@@ -6,6 +6,10 @@ Before version 1.0, a new minor version can have incompatible changes.
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-31
+
+This is the first release.
+
 ### Added
 
 - The `kvslated` server for RESP2 and RESP3 clients, with storage on S3 or on a local disk.
@@ -20,3 +24,8 @@ Before version 1.0, a new minor version can have incompatible changes.
 ### Compatibility
 
 - The storage format is version 25. A release with an older format cannot open a store that this release opened.
+
+### Known limits
+
+- Cluster mode, slot transfers, and failover have tests on one computer with an S3-compatible store. They have no test on Amazon S3 or across hosts.
+- With local storage, Kvslate does not synchronize files to the disk.
