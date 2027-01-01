@@ -39,6 +39,9 @@ use std::time::Duration;
 use slatedb::DbStatus;
 use tokio::sync::watch;
 
+/// Latest supported storage format. Stores activate formats as needed.
+pub const STORAGE_FORMAT_VERSION: u8 = cluster::failover::FORMAT_ID;
+
 /// Enable SlateDB point-read spans for the qualification process.
 pub fn point_read_tracing_enabled() -> bool {
     static ENABLED: LazyLock<bool> =

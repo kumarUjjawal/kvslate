@@ -6,11 +6,28 @@ Before version 1.0, a new minor version can have incompatible changes.
 
 ## Unreleased
 
+## 0.1.1 - 2027-01-01
+
 ### Added
 
 - Docker images for Linux amd64 and arm64.
 - Program archives for Linux amd64, Linux arm64, and macOS arm64.
 - A manual release workflow with a dry run and backfill support.
+
+### Fixed
+
+- All three programs show help and version information. Invalid command lines return a usage error.
+- The server reports its version, storage format, storage type, and listener at startup.
+- For local storage, the startup log shows the absolute data folder path and whether the server created it.
+
+### Compatibility
+
+- The storage format is version 25, the same as in 0.1.0.
+
+### Known limits
+
+- Cluster mode, slot transfers, and failover have tests on one computer with an S3-compatible store. They have no test on Amazon S3 or across hosts.
+- With local storage, Kvslate does not synchronize files to the disk.
 
 ## 0.1.0 - 2026-12-31
 

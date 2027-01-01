@@ -44,6 +44,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked -- --nocapture
       - run: cargo build --locked
+      - run: python3 scripts/check.py cli
       - run: python3 scripts/check.py skeleton
       - run: python3 scripts/check.py strings
       - run: python3 scripts/check.py hashes

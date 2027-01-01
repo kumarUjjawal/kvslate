@@ -19,7 +19,7 @@ from wire_checks.runner import (
 
 
 def main():
-    from wire_checks import collections, connection, hashes, keys, scans, strings
+    from wire_checks import cli, collections, connection, hashes, keys, scans, strings
 
     def check_strings():
         strings.strings()
@@ -27,6 +27,7 @@ def main():
         connection.bootstrap()
 
     checks = {
+        "cli": cli.cli,
         "skeleton": connection.skeleton,
         "strings": check_strings,
         "hashes": hashes.hashes,

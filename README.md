@@ -71,6 +71,17 @@ The [security policy](SECURITY.md) tells you how to report a vulnerability.
 
 The second command returns `hello`. The default listener uses loopback and port 6379.
 
+At startup, the server logs the absolute path of its local data folder to standard error.
+If the server creates the folder, the log line includes `data_dir_created=true`.
+
+## Command-line programs
+
+- Use `kvslated` to start the server, inspect storage, and make or restore checkpoints. [Server commands](docs/command-line.md#kvslated)
+- Use `kvslate-migrate` to inspect a source, copy its data, and verify the copy. [Migration commands](docs/command-line.md#kvslate-migrate)
+- Use `kvslate-supervisor` to operate and monitor failover. [Supervisor commands](docs/commands/failover.md#supervisor-commands)
+
+Each program accepts `--help` (`-h`) and `--version` (`-V`).
+
 ## Run with Docker
 
 The image is `ghcr.io/OWNER/kvslate:VERSION`. Replace `OWNER` with the lowercase repository owner. Replace `VERSION` with the release version.
@@ -104,7 +115,7 @@ Set environment variables before you start `kvslated`.
 | Variable | Purpose and default |
 | --- | --- |
 | `KVSLATE_LISTEN` | Socket address. The default uses loopback and port 6379. Port 0 selects a free port. |
-| `KVSLATE_DATA_DIR`, `KVSLATE_LOCAL_PREFIX` | Local store directory and prefix. The defaults are `kvslate-data` and `kvslate`. |
+| `KVSLATE_DATA_DIR`, `KVSLATE_LOCAL_PREFIX` | The default folder is `kvslate-data` in the current working folder. The default store prefix is `kvslate`. |
 | `KVSLATE_S3_BUCKET`, `KVSLATE_S3_PREFIX`, `AWS_REGION` | S3 store location. Set all three for S3 mode. Use a dedicated prefix and workload credentials. |
 | `KVSLATE_PASSWORD` | Password for the `default` user. S3 mode and TLS require it. |
 | `KVSLATE_TLS_CERT`, `KVSLATE_TLS_KEY` | Paths to a PEM certificate chain and private key. Set both for TLS. Listeners outside loopback require authenticated TLS. |

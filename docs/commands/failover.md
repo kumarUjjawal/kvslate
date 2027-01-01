@@ -2,6 +2,23 @@
 
 Kvslate failover uses the `kvslate-supervisor` program. Sentinel is unsupported.
 
+## Supervisor commands
+
+Use the same JSON configuration for all commands.
+If the configuration has `cluster_shards`, give the primary ID to `run` and `switchover`.
+If you omit the primary ID from `status`, it shows the full journal.
+
+| Example | Effect |
+| --- | --- |
+| `kvslate-supervisor init failover.json` | Initialize the failover journal. Run this command once before you start the supervisor. |
+| `kvslate-supervisor run failover.json` | Start the supervisor on the controller. It monitors the writer and manages handoffs. |
+| `kvslate-supervisor route failover.json` | Listen at the stable endpoint and forward connections to the active writer. Use this command for standalone failover. |
+| `kvslate-supervisor status failover.json` | Show the current generation, active writer, and pending changes as JSON. |
+| `kvslate-supervisor switchover failover.json` | Request a planned handoff. Keep the supervisor running so that it can do the handoff. |
+| `kvslate-supervisor retire cluster.json` | Retire the supervised cluster and stop writer admission. Use this command in the offline detach procedure. |
+| `kvslate-supervisor prepare-detach cluster.json primary-1` | Save the final topology for one primary and keep its startup guard. |
+| `kvslate-supervisor release-detached cluster.json primary-1` | Verify the saved topology and release the primary startup guard. First finish preparation for all primaries. |
+
 ## Standalone failover
 
 Standalone clients use one stable endpoint.

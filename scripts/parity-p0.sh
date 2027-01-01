@@ -13,7 +13,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -- --nocapture
 cargo build --locked --bins
 
-for check in skeleton strings hashes resp3 scans transactions collections; do
+for check in cli skeleton strings hashes resp3 scans transactions collections; do
     python3 scripts/check.py "$check"
 done
 # The cluster families run below with their fault cases.

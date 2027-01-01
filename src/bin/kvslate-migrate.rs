@@ -1,7 +1,11 @@
+mod cli;
+
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redis::{Cmd, ConnectionLike, Parser, RedisResult, Value};
@@ -1115,44 +1119,119 @@ fn verify(source: &mut Connection, target: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+const HELP: &str = "Usage: kvslate-migrate COMMAND [ARGUMENTS] [--help | --version]
+
+Commands:
+  inspect SOURCE                    List the source data types and count keys.
+  copy SOURCE TARGET [--workers N]  Copy data to an empty target.
+  verify SOURCE TARGET              Compare data and expiry times.
+
+Use IP:PORT for each endpoint. Copy accepts 1 to 8 workers. The default is 1.
+Run kvslated with no arguments to start a Kvslate server.
+
+Options:
+  -h, --help      Show this help.
+  -V, --version   Show the program version.
+
+Environment:
+  KVSLATE_MIGRATE_SOURCE_PASSWORD, KVSLATE_MIGRATE_TARGET_PASSWORD
+      Set the default user passwords for the two endpoints. Both are unset by default.
+  KVSLATE_MIGRATE_SOURCE_OPERATOR_PASSWORD, KVSLATE_MIGRATE_TARGET_OPERATOR_PASSWORD
+      Set the operator passwords for migration of named namespaces. Both are unset by default.
+";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Inspect(SocketAddr),
+    Copy(SocketAddr, SocketAddr, usize),
+    Verify(SocketAddr, SocketAddr),
+}
+
+fn parse_command(args: &[OsString]) -> std::result::Result<Command, &'static str> {
+    let args = args
+        .iter()
+        .map(|arg| cli::text(arg))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let endpoint = |addr: &str| addr.parse().map_err(|_| "endpoint must be IP:PORT");
     match args.as_slice() {
-        [mode, addr] if mode == "inspect" => namespaces::inspect(addr.parse()?),
-        [mode, from, to] if mode == "copy" || mode == "verify" => {
-            transfer(mode, from.parse()?, to.parse()?, 1)
-        }
-        [mode, from, to, flag, workers] if mode == "copy" && flag == "--workers" => {
-            let workers = workers.parse()?;
+        ["inspect", addr] => Ok(Command::Inspect(endpoint(addr)?)),
+        ["copy", from, to] => Ok(Command::Copy(endpoint(from)?, endpoint(to)?, 1)),
+        ["verify", from, to] => Ok(Command::Verify(endpoint(from)?, endpoint(to)?)),
+        ["copy", from, to, "--workers", workers] => {
+            let workers = workers.parse().map_err(|_| "invalid copy worker count")?;
             if !(1..=MAX_COPY_WORKERS).contains(&workers) {
-                return Err(format!("copy workers must be between 1 and {MAX_COPY_WORKERS}").into());
+                return Err("copy worker count is out of range");
             }
-            transfer(mode, from.parse()?, to.parse()?, workers)
+            Ok(Command::Copy(endpoint(from)?, endpoint(to)?, workers))
         }
-        _ => Err("usage: kvslate-migrate inspect SOURCE | copy SOURCE TARGET [--workers N] | verify SOURCE TARGET\nEndpoints are IP:PORT. Use KVSLATE_MIGRATE_SOURCE_PASSWORD and KVSLATE_MIGRATE_TARGET_PASSWORD for AUTH. Use KVSLATE_MIGRATE_TARGET_OPERATOR_PASSWORD for named destinations.".into()),
+        _ => Err("invalid command or arguments"),
     }
 }
 
-fn transfer(mode: &str, from: SocketAddr, to: SocketAddr, workers: usize) -> Result<()> {
+fn validate_endpoints(from: SocketAddr, to: SocketAddr) -> Result<()> {
     if from == to
         || (from.port() == to.port() && from.ip().to_canonical() == to.ip().to_canonical())
     {
         return Err("source and destination must be distinct".into());
     }
-    if mode == "verify" {
-        return namespaces::verify_all(from, to);
-    }
-    namespaces::copy_all(from, to, workers).map_err(|error| {
-        format!(
-            "{error}. Keep the staging prefix isolated and use a fresh prefix for a clean retry"
-        )
-        .into()
-    })
+    Ok(())
 }
 
-fn main() {
-    if let Err(error) = run() {
+fn run(command: Command) -> Result<()> {
+    match command {
+        Command::Inspect(addr) => namespaces::inspect(addr),
+        Command::Copy(from, to, workers) => {
+            validate_endpoints(from, to)?;
+            namespaces::copy_all(from, to, workers).map_err(|error| {
+                format!("{error}. Keep the staging prefix isolated and use a fresh prefix for a clean retry").into()
+            })
+        }
+        Command::Verify(from, to) => {
+            validate_endpoints(from, to)?;
+            namespaces::verify_all(from, to)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let command = match cli::command(HELP, None, parse_command) {
+        Ok(command) => command,
+        Err(status) => return status,
+    };
+    if let Err(error) = run(command) {
         eprintln!("kvslate-migrate: {error}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use cli::args;
+
+    #[test]
+    fn parses_endpoints_and_worker_counts() {
+        let (from, to) = ("127.0.0.1:6379", "[::1]:6380");
+        let (source, target) = (from.parse().unwrap(), to.parse().unwrap());
+        assert_eq!(
+            parse_command(&args(&["inspect", from])),
+            Ok(Command::Inspect(source))
+        );
+        assert_eq!(
+            parse_command(&args(&["verify", from, to])),
+            Ok(Command::Verify(source, target))
+        );
+        assert_eq!(
+            parse_command(&args(&["copy", from, to])),
+            Ok(Command::Copy(source, target, 1))
+        );
+        assert_eq!(
+            parse_command(&args(&["copy", from, to, "--workers", "8"])),
+            Ok(Command::Copy(source, target, 8)),
+        );
+        assert!(parse_command(&args(&["inspect", "localhost:6379"])).is_err());
+        assert!(parse_command(&args(&["copy", from, to, "--workers", "9"])).is_err());
+        assert!(parse_command(&args(&["verify", from, to, "--workers", "2"])).is_err());
     }
 }

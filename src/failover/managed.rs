@@ -3,14 +3,14 @@ use super::{
     check_shard_binding, prefix, verify_writer,
 };
 use slatedb::object_store::{ObjectStore, path::Path};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 pub struct Managed {
     pub store: Arc<dyn ObjectStore>,
     pub prefix: Path,
     pub address: SocketAddr,
-    pub local: bool,
+    pub local_directory: Option<PathBuf>,
     pub cluster: Option<ClusterControl>,
     journal: Journal,
     ticket: Uuid,
@@ -65,6 +65,10 @@ impl Managed {
             .await?;
         let op = record.pending.ok_or("missing launch record")?;
         let prefix = prefix(&op.to.prefix)?;
+        let local_directory = match config.writer_backend() {
+            Store::Local { directory } => Some(directory.canonicalize()?),
+            Store::S3 { .. } => None,
+        };
         let store = config.writer_store()?;
         let cluster = ClusterControl::writer(&config, journal.clone(), ticket)?;
         if cluster.is_some() {
@@ -85,7 +89,7 @@ impl Managed {
             store,
             prefix,
             address: host.address,
-            local: matches!(config.writer_backend(), Store::Local { .. }),
+            local_directory,
             cluster,
             journal,
             ticket,
