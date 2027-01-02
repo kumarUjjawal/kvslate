@@ -6,6 +6,10 @@ Before version 1.0, a new minor version can have incompatible changes.
 
 ## Unreleased
 
+### Added
+
+- A project website with a quick start and documentation index.
+
 ## 0.1.1 - 2027-01-01
 
 ### Added

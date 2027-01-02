@@ -4,6 +4,8 @@ Kvslate is a durable key-value server that uses [SlateDB](https://slatedb.io/) f
 It accepts RESP2 and RESP3 requests from Redis clients.
 It supports a subset of Redis 7.2 commands and has additional commands.
 
+[Project website](https://kumarujjawal.github.io/kvslate/)
+
 ## When to use Kvslate
 
 Kvslate is applicable to a deployment with all these properties:

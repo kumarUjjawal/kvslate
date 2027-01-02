@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Kvslate | Persistent storage for Redis clients</title>
+  <meta name="description" content="Kvslate is a key-value server for Redis clients. It stores data with SlateDB on S3 or on a local disk.">
+  <meta property="og:title" content="Kvslate | Persistent storage for Redis clients">
+  <meta property="og:description" content="Kvslate is a key-value server for Redis clients. It stores data with SlateDB on S3 or on a local disk.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="frame header-inner">
+      <a class="wordmark" href="./" aria-current="page">Kvslate</a>
+      <nav class="header-links" aria-label="Main">
+        <a href="docs/">Docs</a>
+        <a href="#quick-start">Quick start</a>
+        <a href="#status">Status</a>
+        <a href="https://github.com/kumarUjjawal/kvslate">GitHub</a>
+      </nav>
+      <details class="mobile-menu">
+        <summary aria-label="Main menu"><span class="menu-icon" aria-hidden="true"></span></summary>
+        <nav aria-label="Main">
+          <a href="docs/">Docs</a>
+          <a href="#quick-start">Quick start</a>
+          <a href="#status">Status</a>
+          <a href="https://github.com/kumarUjjawal/kvslate">GitHub</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="frame hero" aria-labelledby="hero-title">
+      <svg class="hero-art" viewBox="0 0 480 475" aria-hidden="true" focusable="false">
+        <defs>
+          <g id="storage-layer" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round">
+            <path class="layer-top" d="M32 98 238 28 442 98 238 172Z"/>
+            <path class="layer-edge" d="M32 98v31l206 75v-32Zm206 74v32l204-75V98Z"/>
+            <path fill="none" d="M82 81 287 154m-153-90 204 72m-154-90 205 72M82 116l206-71m-154 90 206-72m-154 90 205-72M50 118l46 17m13 5 24 9m139 29 59-21m11-4 24-9m11-4 44-16"/>
+          </g>
+        </defs>
+        <g class="art-guides" fill="none" stroke="currentColor">
+          <path d="M11 220 240 305 470 220M11 300l229 85 230-85M11 380l229 85 230-85M240 14v451"/>
+          <path stroke-dasharray="3 6" d="M32 99v307m410-307v307M11 220v160m459-160v160"/>
+          <circle cx="240" cy="465" r="4"/>
+          <circle cx="11" cy="380" r="3"/>
+          <circle cx="470" cy="380" r="3"/>
+        </g>
+        <use href="#storage-layer" x="0" y="236"/>
+        <use href="#storage-layer" x="0" y="160"/>
+        <use href="#storage-layer" x="0" y="84"/>
+        <use href="#storage-layer" x="0" y="8"/>
+      </svg>
+      <div class="hero-copy">
+        <h1 id="hero-title">Persistent storage <span>for Redis clients</span></h1>
+        <p>Kvslate is a Rust key-value server for Redis clients.
+          It stores data with SlateDB on S3 or on a local disk.</p>
+        <div class="actions">
+          <a class="button primary" href="docs/">Documentation</a>
+          <a class="button" href="https://github.com/kumarUjjawal/kvslate">GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="frame overview" aria-label="Project overview">
+      <nav class="resource-strip" aria-label="Project resources">
+        <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/README.md">Command reference</a>
+        <a href="https://github.com/kumarUjjawal/kvslate/blob/main/CHANGELOG.md">Release notes</a>
+        <a href="https://github.com/kumarUjjawal/kvslate/blob/main/SECURITY.md">Security policy</a>
+      </nav>
+      <p class="overview-statement">Kvslate serves workloads that can wait for durable storage before a write reply.
+        On S3, a replacement writer can recover the store without the local disk of the previous writer.</p>
+      <div class="overview-grid">
+        <div class="overview-item">
+          <h2 class="eyebrow">Clients</h2>
+          <p class="overview-value">RESP2 and RESP3</p>
+          <p>Kvslate supports a subset of Redis 7.2 commands.</p>
+          <a class="panel-link" href="docs/#clients">Client reference <span aria-hidden="true">→</span></a>
+        </div>
+        <div class="overview-item">
+          <h2 class="eyebrow">Storage</h2>
+          <p class="overview-value">S3 or local disk</p>
+          <p>SlateDB manages the write-ahead log and sorted tables.</p>
+          <a class="panel-link" href="docs/#operations">Storage reference <span aria-hidden="true">→</span></a>
+        </div>
+        <div class="overview-item">
+          <h2 class="eyebrow">License</h2>
+          <p class="overview-value">Apache 2.0</p>
+          <p>The repository also includes <a href="https://github.com/kumarUjjawal/kvslate/blob/main/NOTICE">project notices</a>.</p>
+          <a class="panel-link" href="https://github.com/kumarUjjawal/kvslate/blob/main/LICENSE">License text <span aria-hidden="true">→</span></a>
+        </div>
+      </div>
+    </section>
+
+    <section class="frame feature-section" id="engine" aria-labelledby="engine-title">
+      <h2 class="eyebrow section-label" id="engine-title">The engine</h2>
+      <div class="engine">
+        <div class="engine-content">
+          <div class="engine-intro">
+            <h3>One writer per store</h3>
+            <p>One ordered engine runs data commands. Each store has one active writer.
+              Kvslate sends a successful write reply only after SlateDB makes the write durable.</p>
+            <a class="panel-link engine-mobile-ref" href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/architecture.md">Architecture <span aria-hidden="true">→</span></a>
+          </div>
+          <nav class="engine-list" aria-label="Engine reference">
+            <a class="engine-primary" href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/architecture.md#request-order-and-durability">
+              <strong>Request order</strong><small>Command order and durable replies</small>
+            </a>
+            <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/architecture.md#storage-and-key-layout">
+              <strong>Storage layout</strong><small>SlateDB and the key layout</small>
+            </a>
+            <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/architecture.md#transactions">
+              <strong>Transactions</strong><small>Snapshots and commits</small>
+            </a>
+            <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/replication.md">
+              <strong>Replication</strong><small>Read-only replicas</small>
+            </a>
+            <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/failover.md">
+              <strong>Failover</strong><small>Writer replacement</small>
+            </a>
+          </nav>
+        </div>
+        <figure class="write-path">
+          <figcaption>
+            <span class="eyebrow">Write path</span>
+            <a class="panel-link" href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/architecture.md">Architecture <span aria-hidden="true">→</span></a>
+          </figcaption>
+          <svg viewBox="0 0 432 385" role="img" aria-labelledby="path-title path-description">
+            <title id="path-title">Kvslate write path</title>
+            <desc id="path-description">A Redis client sends a request to kvslated. SlateDB writes to S3 or a local disk. After SlateDB makes the write durable, kvslated replies to the client.</desc>
+            <defs>
+              <marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <path d="M0 0 7 3.5 0 7" fill="currentColor"/>
+              </marker>
+            </defs>
+            <g class="flow-lines" fill="none" stroke="currentColor" stroke-width="1.35" marker-end="url(#arrowhead)">
+              <path d="M167 62v41"/>
+              <path d="M167 165v42"/>
+              <path d="M167 269v29H92v28"/>
+              <path d="M167 298h76v28"/>
+              <path d="M258 134h68V32h-68" stroke-dasharray="4 3"/>
+            </g>
+            <g class="flow-boxes" stroke="currentColor">
+              <rect x="77" y="9" width="180" height="53"/>
+              <rect class="flow-writer" x="77" y="112" width="180" height="53"/>
+              <rect x="77" y="216" width="180" height="53"/>
+              <rect x="25" y="334" width="134" height="42"/>
+              <rect x="176" y="334" width="134" height="42"/>
+            </g>
+            <g class="flow-text" text-anchor="middle">
+              <text x="167" y="41">Redis client</text>
+              <text class="flow-invert" x="167" y="144">kvslated</text>
+              <text x="167" y="248">SlateDB</text>
+              <text x="92" y="360">S3</text>
+              <text x="243" y="360">Local disk</text>
+            </g>
+            <text class="flow-caption" x="338" y="76">Durable<tspan x="338" dy="16">reply</tspan></text>
+          </svg>
+        </figure>
+      </div>
+    </section>
+
+    <section class="frame quick-section" id="quick-start" aria-labelledby="quick-title">
+      <div class="section-heading">
+        <h2 class="eyebrow" id="quick-title">Quick start</h2>
+        <a class="panel-link" href="docs/#getting-started">Installation guide <span aria-hidden="true">→</span></a>
+      </div>
+      <div class="terminal">
+        <nav class="terminal-methods" aria-label="Installation methods">
+          <a class="method-cargo" href="#cargo">Cargo</a>
+          <a class="method-docker" href="#docker">Docker</a>
+        </nav>
+        <section class="install-cargo" id="cargo" aria-label="Cargo quick start" tabindex="-1">
+          <h3 class="print-method">Cargo</h3>
+          <p class="terminal-note">Install Rust and <code>redis-cli</code>. Install Kvslate from
+            crates.io. Then start the server.</p>
+          <pre class="terminal-command" tabindex="0"><code>cargo install kvslate --locked
+kvslated</code></pre>
+          <p class="terminal-note">Wait for <code>READY</code>. Then send these commands in a second terminal.</p>
+          <pre class="terminal-output" tabindex="0"><code>redis-cli SET greeting hello
+redis-cli GET greeting</code></pre>
+          <p class="terminal-note terminal-result">The second command returns <code>hello</code>.</p>
+        </section>
+        <section class="install-docker" id="docker" aria-label="Docker quick start" tabindex="-1">
+          <h3 class="print-method">Docker</h3>
+          <p class="terminal-note">After the release workflow publishes the image, pull it with this command.</p>
+          <pre class="terminal-output" tabindex="0"><code>docker pull \
+  ghcr.io/kumarujjawal/kvslate:latest</code></pre>
+          <p class="terminal-note">The <code>0.1.1</code> tag selects a release. The <code>0.1</code> tag follows the series.
+            The container requires a password and TLS files.
+            See the <a href="https://github.com/kumarUjjawal/kvslate/blob/main/README.md#run-with-docker">Docker instructions</a>.</p>
+        </section>
+      </div>
+    </section>
+
+    <section class="frame status" id="status" aria-labelledby="status-title">
+      <h2 id="status-title" class="eyebrow section-label">Status and limits</h2>
+      <div class="status-copy">
+        <p>Kvslate is a preview. A release can change the storage format.
+          An older release cannot open a store that uses the new format.</p>
+        <p>Tests cover cluster mode, slot transfers, and failover on one computer with an S3-compatible store.
+          This test coverage excludes Amazon S3 and deployments across hosts.</p>
+        <p>With local storage, Kvslate uses no disk synchronization. After a successful write reply, the data survives a server process failure.
+          If the host loses power, Kvslate can lose data.</p>
+      </div>
+    </section>
+
+    <section class="frame closing" aria-labelledby="closing-title">
+      <h2 id="closing-title">Documentation</h2>
+      <p>The reference covers configuration, command behavior, storage, and recovery.</p>
+      <div class="actions">
+        <a class="button primary" href="docs/">Browse the docs</a>
+        <a class="button" href="https://github.com/kumarUjjawal/kvslate">View on GitHub</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <a href="https://github.com/kumarUjjawal/kvslate/blob/main/LICENSE">Apache License 2.0</a>
+      <nav aria-label="Footer">
+        <a href="docs/">Documentation</a>
+        <a href="https://github.com/kumarUjjawal/kvslate/blob/main/SECURITY.md">Security</a>
+        <a href="https://github.com/kumarUjjawal/kvslate">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

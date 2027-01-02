@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Documentation | Kvslate</title>
+  <meta name="description" content="Find installation, configuration, command, and operations documentation for Kvslate.">
+  <meta property="og:title" content="Documentation | Kvslate">
+  <meta property="og:description" content="Find installation, configuration, command, and operations documentation for Kvslate.">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body class="docs-page">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="header-inner docs-header">
+      <a class="wordmark" href="../">Kvslate</a>
+      <nav class="header-links" aria-label="Main">
+        <a href="./" aria-current="page">Docs</a>
+        <a href="../#quick-start">Quick start</a>
+        <a href="../#status">Status</a>
+        <a href="https://github.com/kumarUjjawal/kvslate">GitHub</a>
+      </nav>
+      <details class="mobile-menu">
+        <summary aria-label="Main menu"><span class="menu-icon" aria-hidden="true"></span></summary>
+        <nav aria-label="Main">
+          <a href="./" aria-current="page">Docs</a>
+          <a href="../#quick-start">Quick start</a>
+          <a href="../#status">Status</a>
+          <a href="https://github.com/kumarUjjawal/kvslate">GitHub</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+
+  <details class="mobile-outline">
+    <summary>On this page</summary>
+    <nav aria-label="On this page">
+      <a href="#getting-started">Run Kvslate</a>
+      <a href="#clients">Use a Redis client</a>
+      <a href="#operations">Storage and operations</a>
+    </nav>
+  </details>
+
+  <div class="docs-layout">
+    <aside class="docs-sidebar">
+      <nav aria-label="Documentation">
+        <details open>
+          <summary>Getting started</summary>
+          <a href="./" aria-current="page">Documentation</a>
+          <a href="../#quick-start">Quick start</a>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/README.md#configuration">Configuration</a>
+        </details>
+        <details>
+          <summary>Client reference</summary>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/README.md">Commands</a>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/connection.md">Connections and transactions</a>
+        </details>
+        <details>
+          <summary>Operations</summary>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/architecture.md">Architecture</a>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/command-line.md">Command-line programs</a>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/cluster.md">Cluster mode</a>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/replication.md">Replication</a>
+          <a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/failover.md">Failover</a>
+        </details>
+      </nav>
+    </aside>
+
+    <main class="docs-content" id="main" tabindex="-1">
+      <div class="docs-intro">
+        <h1>Documentation</h1>
+        <p>Installation, commands, and operations for Kvslate.</p>
+      </div>
+      <p>The reference pages are in the Kvslate repository on GitHub.</p>
+
+      <section aria-labelledby="getting-started">
+        <h2 id="getting-started">Run Kvslate</h2>
+        <dl class="doc-links">
+          <div>
+            <dt><a href="../#quick-start">Quick start</a></dt>
+            <dd>Run a local example with a Redis client.</dd>
+          </div>
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/README.md#run-with-docker">Docker</a></dt>
+            <dd>Run a container with local storage or S3.</dd>
+          </div>
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/README.md#configuration">Configuration</a></dt>
+            <dd>Set the environment variables for storage, listeners, and TLS.</dd>
+          </div>
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/command-line.md">Command-line programs</a></dt>
+            <dd>Find flags and subcommands for the server, migration tool, and supervisor.</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section aria-labelledby="clients">
+        <h2 id="clients">Use a Redis client</h2>
+        <dl class="doc-links">
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/README.md">Command reference</a></dt>
+            <dd>Find supported commands and common client rules.</dd>
+          </div>
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/connection.md">Connections and transactions</a></dt>
+            <dd>Find authentication, client control, and transaction commands.</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section aria-labelledby="operations">
+        <h2 id="operations">Storage and operations</h2>
+        <dl class="doc-links">
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/architecture.md">Architecture</a></dt>
+            <dd>Read about request order, durability, limits, and recovery.</dd>
+          </div>
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/cluster.md">Cluster mode</a></dt>
+            <dd>Find the procedures for cluster setup and slot transfer.</dd>
+          </div>
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/replication.md">Replication</a></dt>
+            <dd>Configure read-only replicas.</dd>
+          </div>
+          <div>
+            <dt><a href="https://github.com/kumarUjjawal/kvslate/blob/main/docs/commands/failover.md">Failover</a></dt>
+            <dd>Configure the supervisor for a standalone writer or a fixed cluster topology.</dd>
+          </div>
+        </dl>
+      </section>
+    </main>
+
+    <aside class="docs-outline">
+      <p class="eyebrow">On this page</p>
+      <nav aria-label="On this page">
+        <a href="#getting-started">Run Kvslate</a>
+        <a href="#clients">Use a Redis client</a>
+        <a href="#operations">Storage and operations</a>
+      </nav>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <a href="https://github.com/kumarUjjawal/kvslate/blob/main/LICENSE">Apache License 2.0</a>
+      <nav aria-label="Footer">
+        <a href="../">Home</a>
+        <a href="https://github.com/kumarUjjawal/kvslate/blob/main/SECURITY.md">Security</a>
+        <a href="https://github.com/kumarUjjawal/kvslate">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
